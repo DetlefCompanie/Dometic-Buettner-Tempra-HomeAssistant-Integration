@@ -1,1 +1,2 @@
 pytest>=8.0
+bleak-retry-connector>=3.5.0

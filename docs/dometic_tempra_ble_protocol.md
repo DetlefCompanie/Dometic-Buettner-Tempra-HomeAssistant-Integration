@@ -205,3 +205,33 @@ Remaining candidates:
    whose handles are off by one or two from what the device actually reports.
 3. **Something in the sequence is still missing**, in the same way the `C8`
    write was missing.
+
+### 7.6 The BLE module wedges under aborted sessions (2026-11-30)
+
+Observed on `KAE_400100_TLB100` (`48:02:AF:09:4B:88`) via an ESPHome proxy,
+integration 0.8.x. After a night of failed and aborted sessions the module
+reached a stuck state that lasted for days: it still accepts the link and the
+RX-credits write, but never indicates TX credits again. Until a power cycle,
+neither Home Assistant nor the app can use it.
+
+What led up to it, from the Home Assistant logs:
+
+- Every failed connect attempt inside `establish_connection()` fired the
+  disconnected callback. That left a stale "dropped" flag set, so the
+  integration tore down each good link about 0.3 s after granting credits.
+  This happened hundreds of times per night.
+- A single connect fanned out into 10–200 link-layer connect/drop cycles.
+- `APP+RDN=1` went out every 12 s and `APP+DAT` every 40 s, with a full
+  re-handshake every 10 minutes. The app sends each command once.
+- The battery only streamed in short bursts right after each `APP+RDN=1` and
+  went silent after about 25 s. The integration then reconnected every 1–2
+  minutes.
+
+The fixes in 0.9.0:
+
+- Clear the flag once the link is up.
+- Send the handshake once.
+- Nudge a silent stream at most once.
+- Back off 30 s → 10 min.
+- Grant `C8` credits like the app.
+- Unsubscribe before disconnecting.

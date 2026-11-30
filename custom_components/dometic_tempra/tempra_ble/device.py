@@ -67,19 +67,26 @@ from .parser import FrameStream, decode_frame
 
 _LOGGER = logging.getLogger(__name__)
 
-#: Backoff bounds after a failed poll, seconds.
-_BACKOFF_START = 5.0
-_BACKOFF_MAX = POLL_INTERVAL
+#: Backoff after a session that failed or did not stay healthy, seconds. It
+#: doubles on every consecutive failure. The battery's BLE module (Telit TIO)
+#: wedges after enough aborted sessions -- it still accepts the link but never
+#: grants credits again until power-cycled -- so we back off hard rather than
+#: hammer it: the old 5 s start / 60 s cap meant a connect attempt (each one
+#: fanning out into dozens of link-layer retries) every minute for hours.
+_BACKOFF_START = 30.0
+_BACKOFF_MAX = 600.0
 
-#: Persistent-connection timing. We hold the link open like the Dometic app
-#: instead of connecting for a few seconds each minute. The bus master echoes a
-#: relayed sibling only in bursts, minutes apart; polling misses most of them,
-#: so staying connected is the only way a second battery shows up promptly and
-#: stays. We nudge the realtime stream and periodically re-request a full dump.
-_RECONNECT_DELAY = 5.0  # gap before reconnecting after the master drops us
-_KEEPALIVE_INTERVAL = 12.0  # how often to nudge the realtime stream (APP+RDN=1)
-_REDATA_INTERVAL = 40.0  # how often to re-request a full all-battery dump (APP+DAT)
-_SESSION_MAX = 600.0  # recycle the link this often for a clean re-handshake
+#: Persistent-connection timing. We hold the link open like the Dometic app:
+#: connect once, handshake once, then just listen. No periodic APP+RDN=1 /
+#: APP+DAT and no scheduled link recycling -- the app sends each command once,
+#: and the constant re-requests (one every 12 s) plus a full re-handshake every
+#: 10 minutes were part of what drove the battery's BLE module over the edge.
+_RECONNECT_DELAY = POLL_INTERVAL  # gap before reconnecting after a healthy session
+_HEALTHY_SESSION = 300.0  # a session counts as healthy after streaming this long
+#: With no inbound packet for this long the stream is considered stalled. The
+#: first stall gets a single APP+RDN=1 nudge; a second one ends the session
+#: cleanly (and the backoff applies).
+_STALL_TIMEOUT = 120.0
 
 #: A node counts as a battery once it reports a plausible state of charge and
 #: pack voltage. Other bus devices (e.g. a solar regulator) do not report SoC,
@@ -120,7 +127,9 @@ class TempraBleDevice:
         self._access_denied = asyncio.Event()
         self._network_seen = asyncio.Event()
         self._dropped = asyncio.Event()
-        self._wake = asyncio.Event()
+        self._refill_pending = False
+        self._refill_task: asyncio.Task[None] | None = None
+        self._last_rx = 0.0  # monotonic time of the last inbound data packet
 
         # Per-node battery state.
         self._states: dict[int, TempraState] = {}
@@ -217,10 +226,6 @@ class TempraBleDevice:
         if ble_device.name:
             self._base_name = ble_device.name
 
-    def request_poll(self) -> None:
-        """Cut the wait short, e.g. when the master advertises again."""
-        self._wake.set()
-
     async def async_start(self) -> None:
         """Start the polling loop."""
         if self._task is not None:
@@ -231,7 +236,6 @@ class TempraBleDevice:
     async def async_stop(self) -> None:
         """Stop polling and disconnect."""
         self._stopping = True
-        self._wake.set()
         if self._task is not None:
             self._task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -244,10 +248,10 @@ class TempraBleDevice:
     async def _run(self) -> None:
         backoff = _BACKOFF_START
         while not self._stopping:
-            connected = False
+            healthy = False
             async with self._radio:
                 try:
-                    connected = await self._async_session()
+                    healthy = await self._async_session()
                 except asyncio.CancelledError:
                     raise
                 except (BleakError, TimeoutError, OSError) as err:
@@ -260,57 +264,50 @@ class TempraBleDevice:
             self._notify()
             if self._stopping:
                 break
-            if connected:
-                # Held the link; reconnect promptly to stay effectively always-on.
+            # Every wait is uninterruptible. The battery keeps advertising even
+            # while refusing connections, and reacting to that is what turns a
+            # brief proxy blip into a reconnect storm that wedges its single
+            # BLE slot. async_stop() still cancels the task, so disabling
+            # stays instant.
+            if healthy:
                 backoff = _BACKOFF_START
-                await self._async_backoff(_RECONNECT_DELAY)
+                delay = _RECONNECT_DELAY
             else:
-                # Could not establish a usable link; back off *uninterruptibly*.
-                # The battery keeps advertising even while refusing connections,
-                # and reacting to that is what turns a brief proxy blip into a
-                # reconnect storm that wedges its single BLE slot. async_stop()
-                # still cancels the task, so disabling stays instant.
-                await self._async_backoff(backoff)
+                delay = backoff
                 backoff = min(backoff * 2, _BACKOFF_MAX)
-
-    async def _async_wait(self, delay: float) -> None:
-        """Wait, but let a fresh advertisement cut a long wait short."""
-        self._wake.clear()
-        with contextlib.suppress(TimeoutError):
-            await asyncio.wait_for(self._wake.wait(), timeout=delay)
+            _LOGGER.debug("%s: reconnecting in %.0f s", self._base_name, delay)
+            await self._async_backoff(delay)
 
     async def _async_backoff(self, delay: float) -> None:
-        """Wait out a post-failure backoff, ignoring advertisement wake-ups.
+        """Wait before the next connection attempt; never cut short.
 
-        Unlike :meth:`_async_wait` this is not cut short by ``request_poll``:
-        while the battery is refusing connections it still advertises, and
+        While the battery is refusing connections it still advertises, and
         reacting to every advertisement would reconnect in a tight loop. The
         task is still cancellable, so :meth:`async_stop` remains instant.
         """
-        self._wake.clear()
         await asyncio.sleep(delay)
 
     async def _async_session(self) -> bool:
-        """Connect, handshake, then hold the link open and keep it streaming.
+        """Connect, handshake once, then hold the link open and listen.
 
         The Dometic app stays connected rather than polling, and that is the
         only way a relayed sibling -- echoed by the master only in bursts,
-        minutes apart -- shows up promptly and stays. After the handshake we
-        keep the realtime stream alive (APP+RDN=1) and periodically re-request a
-        full all-battery dump (APP+DAT), until the master drops us, we are asked
-        to stop, or the session has run long enough to warrant a clean restart.
+        minutes apart -- shows up promptly and stays. Like the app we send the
+        handshake exactly once and then only listen, until the master drops
+        us, we are asked to stop, or the stream stays silent (see
+        :data:`_STALL_TIMEOUT`).
 
-        Returns True once the link was established and handshook (so reconnect
-        soon), False if it never got that far (so back off).
+        Returns True if the session streamed telemetry for long enough to count
+        as healthy (reconnect at the normal pace), False otherwise (back off).
         """
         self._stream.reset()
         self._remote_credits = 0
         self._local_credits = 0
+        self._refill_pending = False
         self._credit_event.clear()
         self._access_granted.clear()
         self._access_denied.clear()
         self._network_seen.clear()
-        self._dropped.clear()
 
         _LOGGER.debug("%s: connecting to %s", self._base_name, self.address)
         client = await establish_connection(
@@ -322,6 +319,16 @@ class TempraBleDevice:
             use_services_cache=True,
         )
         self._client = client
+        # establish_connection() retries internally, and every failed attempt
+        # fires the disconnected callback. Clearing the flag only *before*
+        # connecting left it set by those stale attempts, so the first command
+        # on a perfectly good link raised "master closed the connection" and
+        # we tore the session down right after granting the battery credits --
+        # hundreds of half-opened TIO sessions per night. Clear it now, once
+        # the link is actually up, and check the link really is up.
+        self._dropped.clear()
+        if not client.is_connected:
+            raise BleakError("link dropped while connecting")
 
         await client.start_notify(NOTIFY_CHAR_UUID, self._on_notification)
         await client.start_notify(TX_CREDITS_CHAR_UUID, self._on_notification)
@@ -329,39 +336,50 @@ class TempraBleDevice:
             await client.start_notify(TX_MTU_CHAR_UUID, self._on_notification)
 
         await self._async_grant_local_credits(client)
-        await asyncio.sleep(0.3)
         try:
             await asyncio.wait_for(self._credit_event.wait(), timeout=CREDIT_WAIT_TIMEOUT)
         except TimeoutError:
-            _LOGGER.debug("%s: battery granted no credits", self._base_name)
+            _LOGGER.warning(
+                "%s: connected, but the battery granted no credits -- its BLE "
+                "module may be stuck; power-cycling the battery resets it",
+                self._base_name,
+            )
             return False
 
-        await self._async_handshake(client)
+        if not await self._async_handshake(client):
+            return False
 
         started = time.monotonic()
-        last_redata = started
+        self._last_rx = started
+        nudged_at: float | None = None
         while not self._stopping and not self._dropped.is_set():
-            if time.monotonic() - started > _SESSION_MAX:
-                _LOGGER.debug("%s: recycling the link after a long session", self._base_name)
-                break
             with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(self._dropped.wait(), timeout=_KEEPALIVE_INTERVAL)
+                await asyncio.wait_for(self._dropped.wait(), timeout=_STALL_TIMEOUT / 4)
             if self._stopping or self._dropped.is_set():
                 break
-            now = time.monotonic()
+            quiet_since = max(self._last_rx, nudged_at or 0.0)
+            if time.monotonic() - quiet_since < _STALL_TIMEOUT:
+                continue
+            if nudged_at is not None and self._last_rx < nudged_at:
+                _LOGGER.debug("%s: stream still silent, ending the session", self._base_name)
+                break
+            _LOGGER.debug("%s: stream silent, nudging it once", self._base_name)
+            nudged_at = time.monotonic()
             try:
-                if now - last_redata >= _REDATA_INTERVAL:
-                    await self._async_send(client, CMD_DATA)
-                    last_redata = now
                 await self._async_send(client, CMD_REALTIME_START)
             except (BleakError, TimeoutError):
                 break
-        return True
+        streamed = self._last_rx - started
+        return streamed >= _HEALTHY_SESSION
 
-    async def _async_handshake(self, client: BleakClientWithServiceCache) -> None:
-        """Run the reply-driven command sequence that starts telemetry."""
+    async def _async_handshake(self, client: BleakClientWithServiceCache) -> bool:
+        """Run the reply-driven command sequence that starts telemetry.
+
+        Returns False if access was not granted -- the session must then end
+        instead of carrying on unauthenticated.
+        """
         if not await self._async_authenticate(client):
-            return
+            return False
         await self._async_send(client, CMD_NETWORK)
         with contextlib.suppress(TimeoutError):
             await asyncio.wait_for(
@@ -369,6 +387,7 @@ class TempraBleDevice:
             )
         await self._async_send(client, CMD_DATA)
         await self._async_send(client, CMD_REALTIME_START)
+        return True
 
     async def _async_authenticate(self, client: BleakClientWithServiceCache) -> bool:
         """Claim access, resetting the stored password if the master denies it."""
@@ -387,8 +406,7 @@ class TempraBleDevice:
         await self._async_send(client, CMD_RESET_PASSWORD)
         await asyncio.sleep(1.0)
         if self._dropped.is_set():
-            _LOGGER.debug("%s: link dropped after reset; re-claim next poll", self._base_name)
-            self.request_poll()
+            _LOGGER.debug("%s: link dropped after reset; re-claim on the next connection", self._base_name)
             return False
         if await self._async_request_access(client):
             _LOGGER.info("%s: password reset and re-claimed successfully", self._base_name)
@@ -443,21 +461,44 @@ class TempraBleDevice:
     async def _async_grant_local_credits(
         self, client: BleakClientWithServiceCache
     ) -> None:
-        """Grant the master a fresh budget of inbound packets."""
-        grant = INITIAL_LOCAL_CREDITS - self._local_credits
+        """Top the master's inbound budget back up to INITIAL_LOCAL_CREDITS.
+
+        The outstanding total never exceeds INITIAL_LOCAL_CREDITS (one byte,
+        as the app sends), and a grant counts only once the battery has
+        acknowledged the write. The old code computed ``255 - outstanding`` and
+        masked it with ``& 0xFF``, so a miscount could send a wrapped value.
+        """
+        outstanding = max(self._local_credits, 0)
+        grant = INITIAL_LOCAL_CREDITS - outstanding
         if grant <= 0:
             return
-        self._local_credits += grant
         _LOGGER.debug("%s: granting %d inbound credits", self._base_name, grant)
-        with contextlib.suppress(BleakError):
+        try:
             await client.write_gatt_char(
-                RX_CREDITS_CHAR_UUID, bytes([grant & 0xFF]), response=True
+                RX_CREDITS_CHAR_UUID, bytes([grant]), response=True
             )
+        except BleakError as err:
+            _LOGGER.debug("%s: credit grant failed: %s", self._base_name, err)
+            return
+        self._local_credits = outstanding + grant
+
+    async def _async_refill_local_credits(
+        self, client: BleakClientWithServiceCache
+    ) -> None:
+        try:
+            await self._async_grant_local_credits(client)
+        finally:
+            self._refill_pending = False
 
     async def _async_disconnect(self) -> None:
+        """Close the link cleanly: unsubscribe first, then disconnect."""
         client, self._client = self._client, None
         if client is None:
             return
+        if client.is_connected:
+            for uuid in (TX_MTU_CHAR_UUID, TX_CREDITS_CHAR_UUID, NOTIFY_CHAR_UUID):
+                with contextlib.suppress(BleakError, TimeoutError, OSError, KeyError, ValueError):
+                    await asyncio.wait_for(client.stop_notify(uuid), timeout=2.0)
         with contextlib.suppress(BleakError, TimeoutError, OSError):
             await client.disconnect()
 
@@ -484,6 +525,7 @@ class TempraBleDevice:
             return
 
         # Data channel (0x0002): every packet here spends one inbound credit.
+        self._last_rx = time.monotonic()
         self._spend_local_credit()
         _LOGGER.debug("%s: <- %s %r", self._base_name, raw.hex(" "), raw)
 
@@ -574,10 +616,13 @@ class TempraBleDevice:
     def _spend_local_credit(self) -> None:
         """Account for one inbound packet, refilling the grant when it runs low."""
         self._local_credits -= 1
-        if self._local_credits <= LOCAL_CREDIT_REFILL_THRESHOLD:
+        if self._local_credits <= LOCAL_CREDIT_REFILL_THRESHOLD and not self._refill_pending:
             client = self._client
-            if client is not None:
-                asyncio.create_task(self._async_grant_local_credits(client))
+            if client is not None and not self._dropped.is_set():
+                self._refill_pending = True
+                self._refill_task = asyncio.create_task(
+                    self._async_refill_local_credits(client)
+                )
 
     def _notify(self) -> None:
         for listener in list(self._listeners):

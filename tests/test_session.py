@@ -1,0 +1,172 @@
+"""Session tests for the BLE connection manager, against a fake battery.
+
+These need ``bleak`` and ``bleak-retry-connector`` (not Home Assistant); they
+are skipped when those are not installed.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+pytest.importorskip("bleak")
+pytest.importorskip("bleak_retry_connector")
+
+sys.path.insert(
+    0,
+    str(Path(__file__).resolve().parents[1] / "custom_components" / "dometic_tempra"),
+)
+
+from tempra_ble import const, device as device_mod  # noqa: E402
+
+
+class FakeBattery:
+    """A Telit TIO peer that grants credits and answers the handshake."""
+
+    def __init__(self) -> None:
+        self.is_connected = True
+        self.writes: list[tuple[str, bytes]] = []
+        self.callbacks: dict[str, object] = {}
+        self.stopped: list[str] = []
+        self.disconnects = 0
+
+    def _emit(self, uuid: str, data: bytes) -> None:
+        sender = SimpleNamespace(uuid=uuid)
+        asyncio.get_running_loop().call_soon(self.callbacks[uuid], sender, bytearray(data))
+
+    async def start_notify(self, uuid, callback) -> None:
+        self.callbacks[uuid] = callback
+
+    async def stop_notify(self, uuid) -> None:
+        self.stopped.append(uuid)
+
+    async def write_gatt_char(self, uuid, data, response=False) -> None:
+        self.writes.append((uuid, bytes(data)))
+        if uuid == const.RX_CREDITS_CHAR_UUID:
+            self._emit(const.TX_CREDITS_CHAR_UUID, bytes([0x8E]))
+        elif data.startswith(b"APP+AEN"):
+            self._emit(const.NOTIFY_CHAR_UUID, b"MST+AEN")
+        elif data == b"APP+NET":
+            self._emit(const.NOTIFY_CHAR_UUID, b"MST+NET=85CF")
+
+    async def disconnect(self) -> None:
+        self.disconnects += 1
+        self.is_connected = False
+
+    def commands(self) -> list[bytes]:
+        return [d for u, d in self.writes if u == const.WRITE_CHAR_UUID]
+
+
+def _make_device(monkeypatch, battery: FakeBattery, failed_attempts: int):
+    async def fake_establish(_cls, _dev, _name, *, disconnected_callback, **_kw):
+        # bleak-retry-connector fires the disconnected callback once per
+        # failed attempt before the attempt that finally succeeds.
+        for _ in range(failed_attempts):
+            disconnected_callback(battery)
+        return battery
+
+    monkeypatch.setattr(device_mod, "establish_connection", fake_establish)
+    ble = SimpleNamespace(address="48:02:AF:09:4B:88", name="KAE_400100_TLB100")
+    return device_mod.TempraBleDevice(ble, radio=asyncio.Lock())
+
+
+async def _run_session(dev, battery, after: float = 0.5):
+    task = asyncio.create_task(dev._async_session())
+    await asyncio.sleep(after)
+    battery.is_connected = False
+    dev._on_disconnected(battery)
+    return await asyncio.wait_for(task, 5)
+
+
+def test_stale_disconnects_do_not_abort_a_good_link(monkeypatch) -> None:
+    """Failed connect attempts must not tear down the link that succeeded."""
+    battery = FakeBattery()
+    dev = _make_device(monkeypatch, battery, failed_attempts=50)
+    asyncio.run(_run_session(dev, battery))
+    assert battery.commands() == [
+        f"APP+AEN={const.DEFAULT_AUTH_TOKEN}".encode(),
+        b"APP+NET",
+        b"APP+DAT",
+        b"APP+RDN=1",
+    ]
+
+
+def test_no_periodic_keepalive_while_streaming(monkeypatch) -> None:
+    """While data flows, the handshake is sent once and nothing after it."""
+    monkeypatch.setattr(device_mod, "_STALL_TIMEOUT", 0.4)
+    battery = FakeBattery()
+    dev = _make_device(monkeypatch, battery, failed_attempts=0)
+
+    async def scenario():
+        task = asyncio.create_task(dev._async_session())
+        for _ in range(15):
+            await asyncio.sleep(0.1)
+            if const.NOTIFY_CHAR_UUID in battery.callbacks:
+                battery._emit(const.NOTIFY_CHAR_UUID, bytes.fromhex("2385cf0200000000"))
+        battery.is_connected = False
+        dev._on_disconnected(battery)
+        await asyncio.wait_for(task, 5)
+
+    asyncio.run(scenario())
+    assert battery.commands().count(b"APP+RDN=1") == 1
+    assert battery.commands().count(b"APP+DAT") == 1
+
+
+def test_silent_stream_is_nudged_once_then_ended(monkeypatch) -> None:
+    monkeypatch.setattr(device_mod, "_STALL_TIMEOUT", 0.2)
+    battery = FakeBattery()
+    dev = _make_device(monkeypatch, battery, failed_attempts=0)
+    healthy = asyncio.run(asyncio.wait_for(dev._async_session(), 5))
+    assert healthy is False
+    assert battery.commands().count(b"APP+RDN=1") == 2  # handshake + one nudge
+
+
+def test_credit_grant_matches_the_app(monkeypatch) -> None:
+    battery = FakeBattery()
+    dev = _make_device(monkeypatch, battery, failed_attempts=0)
+    asyncio.run(_run_session(dev, battery, after=0.2))
+    grants = [d for u, d in battery.writes if u == const.RX_CREDITS_CHAR_UUID]
+    assert grants == [bytes([0xC8])]
+
+
+def test_clean_disconnect_unsubscribes_first(monkeypatch) -> None:
+    battery = FakeBattery()
+    dev = _make_device(monkeypatch, battery, failed_attempts=0)
+
+    async def scenario():
+        task = asyncio.create_task(dev._async_session())
+        await asyncio.sleep(0.2)
+        await dev._async_disconnect()
+        dev._on_disconnected(battery)
+        await asyncio.wait_for(task, 5)
+
+    asyncio.run(scenario())
+    assert set(battery.stopped) == {
+        const.NOTIFY_CHAR_UUID,
+        const.TX_CREDITS_CHAR_UUID,
+        const.TX_MTU_CHAR_UUID,
+    }
+    assert battery.disconnects == 1
+
+
+def test_backoff_grows_after_failed_sessions(monkeypatch) -> None:
+    delays: list[float] = []
+    battery = FakeBattery()
+    dev = _make_device(monkeypatch, battery, failed_attempts=0)
+
+    async def failing_session():
+        raise device_mod.BleakError("no slot")
+
+    async def fake_backoff(delay):
+        delays.append(delay)
+        if len(delays) >= 6:
+            dev._stopping = True
+
+    monkeypatch.setattr(dev, "_async_session", failing_session)
+    monkeypatch.setattr(dev, "_async_backoff", fake_backoff)
+    asyncio.run(dev._run())
+    assert delays == [30.0, 60.0, 120.0, 240.0, 480.0, 600.0]
