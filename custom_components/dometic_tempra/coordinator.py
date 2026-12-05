@@ -80,7 +80,10 @@ class TempraCoordinator(DataUpdateCoordinator[None]):
         service_info: bluetooth.BluetoothServiceInfoBleak,
         change: bluetooth.BluetoothChange,
     ) -> None:
-        """Adopt the freshest BLEDevice, and poll sooner if we have no data."""
+        """Adopt the freshest BLEDevice for the next connection attempt.
+
+        Advertisements deliberately do not trigger a reconnect: the battery
+        keeps advertising while it refuses connections, and reacting to that
+        is what used to turn a blip into a reconnect storm.
+        """
         self.device.set_ble_device(service_info.device)
-        if not self.device.available:
-            self.device.request_poll()

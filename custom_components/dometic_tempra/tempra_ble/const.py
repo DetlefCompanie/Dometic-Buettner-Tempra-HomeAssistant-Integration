@@ -46,10 +46,12 @@ RX_CREDITS_CHAR_UUID: Final = SESSION_CHAR_UUID
 #: subscribe and otherwise ignore it -- our commands are a handful of bytes.
 TX_MTU_CHAR_UUID: Final = "0000000a-0000-1000-8000-008025000000"
 
-#: Initial number of inbound packets we grant the battery (byte on RX credits).
-#: Matches the current Dometic app (0xFF); the exact value is not critical as
-#: long as it is non-zero and refilled before it drains.
-INITIAL_LOCAL_CREDITS: Final = 0xFF
+#: Inbound packets we let the battery have outstanding (byte on RX credits).
+#: 0xC8 (200) is what the Dometic app writes in the iOS captures (section 2 of
+#: the protocol document). We had been granting 0xFF, the one-byte maximum;
+#: with a miscount or leftover credits from an aborted session that leaves no
+#: headroom in the module's counter, so stay at the app's value.
+INITIAL_LOCAL_CREDITS: Final = 0xC8
 
 #: Refill our inbound grant once the battery has spent down to this many.
 LOCAL_CREDIT_REFILL_THRESHOLD: Final = 32
