@@ -87,15 +87,26 @@ _BACKOFF_MAX = 600.0
 #: ``APP+DAT`` full dump. Both are far gentler than the old 12 s / 40 s pace
 #: with a full re-handshake every 10 minutes, and the stale-disconnect bug that
 #: actually wedged the BLE module is fixed separately (see _async_session).
-_RECONNECT_DELAY = POLL_INTERVAL  # gap before reconnecting after a healthy session
-_HEALTHY_SESSION = 300.0  # a session counts as healthy after streaming this long
+#: Gap before reconnecting after a session that delivered battery data. Kept
+#: short: the master ends its streaming mode on its own every few minutes
+#: (see _ESCAPE_GRACE), and a fresh connection is the only thing that brings
+#: the stream back, so a long gap here means stale or unavailable entities.
+_RECONNECT_DELAY = 15.0
 #: How often to re-arm the realtime stream (APP+RDN=1) while connected.
 _KEEPALIVE_INTERVAL = 15.0
 #: How often to re-request a full all-battery dump (APP+DAT) while connected.
 _REDATA_INTERVAL = 120.0
-#: With no inbound packet for this long -- despite the keepalives -- the
-#: stream is considered dead and the session ends cleanly (backoff applies).
-_STALL_TIMEOUT = 120.0
+#: With no battery frame for this long -- despite the keepalives -- the
+#: stream is considered dead and the session ends cleanly.
+_STALL_TIMEOUT = 60.0
+#: The master sends ``+++`` (the Telit TIO escape) when it leaves streaming
+#: mode. Observed 2026-12-05 on KAE_400100_TLB100: after a ``+++`` pair no
+#: APP+RDN=1 or APP+DAT on the same link brings frames back, only a new
+#: connection does. A few frames can still trail the first ``+++``, so the
+#: session ends once no battery frame has arrived for this long after it.
+_ESCAPE_GRACE = 20.0
+#: Inbound packet the master sends when it leaves streaming mode.
+_ESCAPE = b"+++"
 
 #: A node counts as a battery once it reports a plausible state of charge and
 #: pack voltage. Other bus devices (e.g. a solar regulator) do not report SoC,
@@ -139,6 +150,8 @@ class TempraBleDevice:
         self._refill_pending = False
         self._refill_task: asyncio.Task[None] | None = None
         self._last_rx = 0.0  # monotonic time of the last inbound data packet
+        self._last_frame = 0.0  # monotonic time of the last battery frame
+        self._escape_at: float | None = None  # when the master last sent +++
 
         # Per-node battery state.
         self._states: dict[int, TempraState] = {}
@@ -308,8 +321,8 @@ class TempraBleDevice:
         us, we are asked to stop, or the stream stays silent (see
         :data:`_STALL_TIMEOUT`).
 
-        Returns True if the session streamed telemetry for long enough to count
-        as healthy (reconnect at the normal pace), False otherwise (back off).
+        Returns True if the session delivered battery data (reconnect after
+        :data:`_RECONNECT_DELAY`), False otherwise (back off).
         """
         self._stream.reset()
         self._remote_credits = 0
@@ -362,6 +375,8 @@ class TempraBleDevice:
 
         started = time.monotonic()
         self._last_rx = started
+        self._last_frame = started
+        self._escape_at = None
         last_keepalive = started
         last_redata = started
         while not self._stopping and not self._dropped.is_set():
@@ -370,7 +385,15 @@ class TempraBleDevice:
             if self._stopping or self._dropped.is_set():
                 break
             now = time.monotonic()
-            if now - self._last_rx >= _STALL_TIMEOUT:
+            if (
+                self._escape_at is not None
+                and now - max(self._escape_at, self._last_frame) >= _ESCAPE_GRACE
+            ):
+                _LOGGER.debug(
+                    "%s: master left streaming mode (+++), reconnecting", self._base_name
+                )
+                break
+            if now - self._last_frame >= _STALL_TIMEOUT:
                 _LOGGER.debug("%s: stream silent despite keepalives, ending the session", self._base_name)
                 break
             try:
@@ -384,8 +407,10 @@ class TempraBleDevice:
                     last_keepalive = now
             except (BleakError, TimeoutError):
                 break
-        streamed = self._last_rx - started
-        return streamed >= _HEALTHY_SESSION
+        # Any battery data counts as a good session: the master ends streaming
+        # on its own every few minutes, and doubling the backoff after each of
+        # those ordinary ends left the entities unavailable for 20+ minutes.
+        return self._last_frame > started
 
     async def _async_handshake(self, client: BleakClientWithServiceCache) -> bool:
         """Run the reply-driven command sequence that starts telemetry.
@@ -544,6 +569,12 @@ class TempraBleDevice:
         self._spend_local_credit()
         _LOGGER.debug("%s: <- %s %r", self._base_name, raw.hex(" "), raw)
 
+        if raw == _ESCAPE:
+            if self._escape_at is None:
+                _LOGGER.debug("%s: master sent +++ (leaving streaming mode)", self._base_name)
+            self._escape_at = self._last_rx
+            return
+
         if raw[:4] == b"MST+":
             self._handle_ascii_reply(raw)
 
@@ -557,6 +588,7 @@ class TempraBleDevice:
                     frame.payload.hex()
                 )
                 continue
+            self._last_frame = self._last_rx
             values = decode_frame(frame)
             node = frame.node
             if values is not None:

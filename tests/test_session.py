@@ -180,3 +180,50 @@ def test_backoff_grows_after_failed_sessions(monkeypatch) -> None:
     monkeypatch.setattr(dev, "_async_backoff", fake_backoff)
     asyncio.run(dev._run())
     assert delays == [30.0, 60.0, 120.0, 240.0, 480.0, 600.0]
+
+
+def test_escape_ends_the_session_as_healthy(monkeypatch) -> None:
+    """After +++ the master never streams again on that link: reconnect soon.
+
+    A session that delivered battery data counts as healthy, so the next
+    connection follows after the short reconnect delay instead of a growing
+    backoff (which left the entities unavailable for 20+ minutes).
+    """
+    monkeypatch.setattr(device_mod, "_KEEPALIVE_INTERVAL", 0.1)
+    monkeypatch.setattr(device_mod, "_ESCAPE_GRACE", 0.3)
+    monkeypatch.setattr(device_mod, "_STALL_TIMEOUT", 5.0)
+    battery = FakeBattery()
+    dev = _make_device(monkeypatch, battery, failed_attempts=0)
+
+    async def scenario():
+        task = asyncio.create_task(dev._async_session())
+        for _ in range(5):
+            await asyncio.sleep(0.1)
+            if const.NOTIFY_CHAR_UUID in battery.callbacks:
+                battery._emit(const.NOTIFY_CHAR_UUID, bytes.fromhex("2385cf0200000000"))
+        battery._emit(const.NOTIFY_CHAR_UUID, b"+++")
+        battery._emit(const.NOTIFY_CHAR_UUID, b"+++")
+        return await asyncio.wait_for(task, 3)
+
+    assert asyncio.run(scenario()) is True
+
+
+def test_frames_after_escape_keep_the_session(monkeypatch) -> None:
+    """Frames that trail a +++ keep the session alive until they stop."""
+    monkeypatch.setattr(device_mod, "_KEEPALIVE_INTERVAL", 0.1)
+    monkeypatch.setattr(device_mod, "_ESCAPE_GRACE", 0.3)
+    monkeypatch.setattr(device_mod, "_STALL_TIMEOUT", 5.0)
+    battery = FakeBattery()
+    dev = _make_device(monkeypatch, battery, failed_attempts=0)
+
+    async def scenario():
+        task = asyncio.create_task(dev._async_session())
+        await asyncio.sleep(0.2)
+        battery._emit(const.NOTIFY_CHAR_UUID, b"+++")
+        for _ in range(8):
+            await asyncio.sleep(0.1)
+            battery._emit(const.NOTIFY_CHAR_UUID, bytes.fromhex("2385cf0200000000"))
+        assert not task.done()
+        return await asyncio.wait_for(task, 3)
+
+    assert asyncio.run(scenario()) is True
