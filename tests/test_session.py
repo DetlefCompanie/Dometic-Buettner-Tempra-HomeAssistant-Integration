@@ -95,9 +95,16 @@ def test_stale_disconnects_do_not_abort_a_good_link(monkeypatch) -> None:
     ]
 
 
-def test_no_periodic_keepalive_while_streaming(monkeypatch) -> None:
-    """While data flows, the handshake is sent once and nothing after it."""
-    monkeypatch.setattr(device_mod, "_STALL_TIMEOUT", 0.4)
+def test_keepalive_rearms_the_stream(monkeypatch) -> None:
+    """While connected, APP+RDN=1 is re-sent regularly and APP+DAT occasionally.
+
+    On real hardware the master stops streaming ~25 s after the handshake
+    (ending with ``+++``) unless the realtime stream is re-armed, and the SoC
+    register never arrives in that first burst.
+    """
+    monkeypatch.setattr(device_mod, "_KEEPALIVE_INTERVAL", 0.15)
+    monkeypatch.setattr(device_mod, "_REDATA_INTERVAL", 0.6)
+    monkeypatch.setattr(device_mod, "_STALL_TIMEOUT", 5.0)
     battery = FakeBattery()
     dev = _make_device(monkeypatch, battery, failed_attempts=0)
 
@@ -112,17 +119,20 @@ def test_no_periodic_keepalive_while_streaming(monkeypatch) -> None:
         await asyncio.wait_for(task, 5)
 
     asyncio.run(scenario())
-    assert battery.commands().count(b"APP+RDN=1") == 1
-    assert battery.commands().count(b"APP+DAT") == 1
+    commands = battery.commands()
+    assert commands.count(b"APP+RDN=1") >= 4
+    assert 2 <= commands.count(b"APP+DAT") <= 4
+    assert commands.count(f"APP+AEN={const.DEFAULT_AUTH_TOKEN}".encode()) == 1
 
 
-def test_silent_stream_is_nudged_once_then_ended(monkeypatch) -> None:
-    monkeypatch.setattr(device_mod, "_STALL_TIMEOUT", 0.2)
+def test_silent_stream_ends_the_session(monkeypatch) -> None:
+    monkeypatch.setattr(device_mod, "_KEEPALIVE_INTERVAL", 0.1)
+    monkeypatch.setattr(device_mod, "_STALL_TIMEOUT", 0.4)
     battery = FakeBattery()
     dev = _make_device(monkeypatch, battery, failed_attempts=0)
     healthy = asyncio.run(asyncio.wait_for(dev._async_session(), 5))
     assert healthy is False
-    assert battery.commands().count(b"APP+RDN=1") == 2  # handshake + one nudge
+    assert battery.commands().count(b"APP+RDN=1") >= 2  # handshake + keepalives
 
 
 def test_credit_grant_matches_the_app(monkeypatch) -> None:

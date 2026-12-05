@@ -76,16 +76,25 @@ _LOGGER = logging.getLogger(__name__)
 _BACKOFF_START = 30.0
 _BACKOFF_MAX = 600.0
 
-#: Persistent-connection timing. We hold the link open like the Dometic app:
-#: connect once, handshake once, then just listen. No periodic APP+RDN=1 /
-#: APP+DAT and no scheduled link recycling -- the app sends each command once,
-#: and the constant re-requests (one every 12 s) plus a full re-handshake every
-#: 10 minutes were part of what drove the battery's BLE module over the edge.
+#: Persistent-connection timing. We hold the link open like the Dometic app
+#: and handshake once per connection. Hardware test on KAE_400100_TLB100
+#: (2026-12-05, via an ESPHome proxy): after the handshake the master streams
+#: for about 6 s, then sends ``+++`` about 25 s after its last frame and goes
+#: silent for good. The SoC register (0x0B) never came in that first burst, so
+#: with "handshake once, then only listen" no battery was ever identified and
+#: every entity stayed unavailable. The stream therefore needs a regular
+#: ``APP+RDN=1`` -- well inside that ~25 s window -- and an occasional
+#: ``APP+DAT`` full dump. Both are far gentler than the old 12 s / 40 s pace
+#: with a full re-handshake every 10 minutes, and the stale-disconnect bug that
+#: actually wedged the BLE module is fixed separately (see _async_session).
 _RECONNECT_DELAY = POLL_INTERVAL  # gap before reconnecting after a healthy session
 _HEALTHY_SESSION = 300.0  # a session counts as healthy after streaming this long
-#: With no inbound packet for this long the stream is considered stalled. The
-#: first stall gets a single APP+RDN=1 nudge; a second one ends the session
-#: cleanly (and the backoff applies).
+#: How often to re-arm the realtime stream (APP+RDN=1) while connected.
+_KEEPALIVE_INTERVAL = 15.0
+#: How often to re-request a full all-battery dump (APP+DAT) while connected.
+_REDATA_INTERVAL = 120.0
+#: With no inbound packet for this long -- despite the keepalives -- the
+#: stream is considered dead and the session ends cleanly (backoff applies).
 _STALL_TIMEOUT = 120.0
 
 #: A node counts as a battery once it reports a plausible state of charge and
@@ -293,7 +302,9 @@ class TempraBleDevice:
         The Dometic app stays connected rather than polling, and that is the
         only way a relayed sibling -- echoed by the master only in bursts,
         minutes apart -- shows up promptly and stays. Like the app we send the
-        handshake exactly once and then only listen, until the master drops
+        handshake once, then keep the realtime stream armed with
+        ``APP+RDN=1`` every :data:`_KEEPALIVE_INTERVAL` and a full
+        ``APP+DAT`` every :data:`_REDATA_INTERVAL`, until the master drops
         us, we are asked to stop, or the stream stays silent (see
         :data:`_STALL_TIMEOUT`).
 
@@ -351,22 +362,26 @@ class TempraBleDevice:
 
         started = time.monotonic()
         self._last_rx = started
-        nudged_at: float | None = None
+        last_keepalive = started
+        last_redata = started
         while not self._stopping and not self._dropped.is_set():
             with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(self._dropped.wait(), timeout=_STALL_TIMEOUT / 4)
+                await asyncio.wait_for(self._dropped.wait(), timeout=_KEEPALIVE_INTERVAL / 3)
             if self._stopping or self._dropped.is_set():
                 break
-            quiet_since = max(self._last_rx, nudged_at or 0.0)
-            if time.monotonic() - quiet_since < _STALL_TIMEOUT:
-                continue
-            if nudged_at is not None and self._last_rx < nudged_at:
-                _LOGGER.debug("%s: stream still silent, ending the session", self._base_name)
+            now = time.monotonic()
+            if now - self._last_rx >= _STALL_TIMEOUT:
+                _LOGGER.debug("%s: stream silent despite keepalives, ending the session", self._base_name)
                 break
-            _LOGGER.debug("%s: stream silent, nudging it once", self._base_name)
-            nudged_at = time.monotonic()
             try:
-                await self._async_send(client, CMD_REALTIME_START)
+                if now - last_redata >= _REDATA_INTERVAL:
+                    await self._async_send(client, CMD_DATA)
+                    last_redata = now
+                    last_keepalive = now
+                    await self._async_send(client, CMD_REALTIME_START)
+                elif now - last_keepalive >= _KEEPALIVE_INTERVAL:
+                    await self._async_send(client, CMD_REALTIME_START)
+                    last_keepalive = now
             except (BleakError, TimeoutError):
                 break
         streamed = self._last_rx - started
