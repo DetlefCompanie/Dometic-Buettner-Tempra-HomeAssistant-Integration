@@ -310,3 +310,92 @@ def test_run_loop_survives_a_hung_session(monkeypatch) -> None:
     asyncio.run(asyncio.wait_for(dev._run(), 3))
     assert attempts == 2
     assert delays == [30.0, 60.0]
+
+
+class OwnedBattery(FakeBattery):
+    """A battery whose password belongs to another device (the Dometic app)."""
+
+    def __init__(self, reset_works: bool = False) -> None:
+        super().__init__()
+        self.reset_works = reset_works
+        self.owned = True
+
+    async def write_gatt_char(self, uuid, data, response=False) -> None:
+        if data == b"APP+RPA":
+            self.writes.append((uuid, bytes(data)))
+            if self.reset_works:
+                self.owned = False
+            self._emit(const.NOTIFY_CHAR_UUID, b"+++")
+            return
+        if data.startswith(b"APP+AEN") and self.owned:
+            self.writes.append((uuid, bytes(data)))
+            self._emit(const.NOTIFY_CHAR_UUID, b"MST+ANE")
+            return
+        await super().write_gatt_char(uuid, data, response)
+
+
+def _fast_reset(monkeypatch) -> None:
+    real_sleep = asyncio.sleep
+
+    async def quick_sleep(delay, *a, **kw):
+        await real_sleep(min(delay, 0.01), *a, **kw)
+
+    monkeypatch.setattr(device_mod.asyncio, "sleep", quick_sleep)
+
+
+def test_password_reset_only_once_per_start(monkeypatch) -> None:
+    """A refused token triggers APP+RPA once, never again on later reconnects."""
+    _fast_reset(monkeypatch)
+    battery = OwnedBattery()
+    dev = _make_device(monkeypatch, battery, failed_attempts=0)
+
+    async def scenario():
+        for _ in range(4):
+            battery.is_connected = True
+            assert await asyncio.wait_for(dev._async_session(), 5) is False
+            await dev._async_disconnect()
+
+    asyncio.run(scenario())
+    assert battery.commands().count(b"APP+RPA") == 1
+    assert battery.commands().count(f"APP+AEN={const.DEFAULT_AUTH_TOKEN}".encode()) == 5
+    assert b"APP+NET" not in battery.commands()
+    assert dev._denied
+
+
+def test_refused_access_retries_slowly(monkeypatch) -> None:
+    """While refused, the loop waits _DENIED_RETRY instead of the backoff."""
+    battery = OwnedBattery()
+    dev = _make_device(monkeypatch, battery, failed_attempts=0)
+    delays: list[float] = []
+
+    async def refused_session():
+        dev._denied = True
+        return False
+
+    async def fake_backoff(delay):
+        delays.append(delay)
+        if len(delays) >= 3:
+            dev._stopping = True
+
+    monkeypatch.setattr(dev, "_async_session", refused_session)
+    monkeypatch.setattr(dev, "_async_backoff", fake_backoff)
+    asyncio.run(dev._run())
+    assert delays == [device_mod._DENIED_RETRY] * 3
+
+
+def test_successful_reset_claims_the_battery(monkeypatch) -> None:
+    battery = OwnedBattery(reset_works=True)
+    dev = _make_device(monkeypatch, battery, failed_attempts=0)
+
+    async def scenario():
+        task = asyncio.create_task(dev._async_session())
+        await asyncio.sleep(1.5)  # past the 1 s pause after APP+RPA
+        battery.is_connected = False
+        dev._on_disconnected(battery)
+        return await asyncio.wait_for(task, 5)
+
+    asyncio.run(scenario())
+    cmds = battery.commands()
+    assert cmds.count(b"APP+RPA") == 1
+    assert b"APP+NET" in cmds
+    assert not dev._denied

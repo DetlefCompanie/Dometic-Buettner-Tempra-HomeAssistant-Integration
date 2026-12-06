@@ -82,7 +82,8 @@ DEFAULT_AUTH_TOKEN: Final = "homeassistant01"
 
 #: Reset the stored password when the battery denies access (MST+ANE), then
 #: re-claim it with DEFAULT_AUTH_TOKEN. This takes the battery away from the
-#: Dometic phone app, which is what the owner asked for.
+#: Dometic phone app, which is what the owner asked for. Done at most once per
+#: start of the integration (see TempraBleDevice._async_authenticate).
 RESET_ON_ACCESS_DENIED: Final = True
 
 #: Command that clears the battery's stored password (the app's "RESET

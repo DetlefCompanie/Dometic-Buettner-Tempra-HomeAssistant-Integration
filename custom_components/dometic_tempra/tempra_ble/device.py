@@ -95,6 +95,14 @@ _BACKOFF_MAX = 600.0
 #: (see _ESCAPE_GRACE), and a fresh connection is the only thing that brings
 #: the stream back, so a long gap here means stale or unavailable entities.
 _RECONNECT_DELAY = 15.0
+#: Gap before asking again after the master refused our token (MST+ANE).
+#: The battery stores exactly one password; while another device (the
+#: Dometic app) holds it, retrying faster changes nothing. On 2026-12-06 the
+#: old code reset the password on *every* refused attempt -- every 30 s at
+#: first -- and the reset never even took. Asking once every ten minutes is
+#: what the app does when it is open, and it picks the battery up within ten
+#: minutes of the other device letting go.
+_DENIED_RETRY = 600.0
 #: How often to re-arm the realtime stream (APP+RDN=1) while connected.
 _KEEPALIVE_INTERVAL = 15.0
 #: How often to re-request a full all-battery dump (APP+DAT) while connected.
@@ -174,6 +182,11 @@ class TempraBleDevice:
         self._last_rx = 0.0  # monotonic time of the last inbound data packet
         self._last_frame = 0.0  # monotonic time of the last battery frame
         self._escape_at: float | None = None  # when the master last sent +++
+        # Password handling. APP+RPA goes out at most once per start of the
+        # integration (see _async_authenticate); _denied steers the run loop
+        # to the slow _DENIED_RETRY pace.
+        self._reset_used = False
+        self._denied = False
 
         # Per-node battery state.
         self._states: dict[int, TempraState] = {}
@@ -320,6 +333,10 @@ class TempraBleDevice:
             if healthy:
                 backoff = _BACKOFF_START
                 delay = _RECONNECT_DELAY
+            elif self._denied:
+                # Refused, not broken: no point in hammering the battery.
+                backoff = _BACKOFF_START
+                delay = _DENIED_RETRY
             else:
                 delay = backoff
                 backoff = min(backoff * 2, _BACKOFF_MAX)
@@ -472,28 +489,52 @@ class TempraBleDevice:
         return True
 
     async def _async_authenticate(self, client: BleakClientWithServiceCache) -> bool:
-        """Claim access, resetting the stored password if the master denies it."""
+        """Claim access, resetting the stored password at most once per start.
+
+        The battery stores one password. If another device (the Dometic app)
+        holds it, the master answers MST+ANE. We then send APP+RPA -- but only
+        once per start of the integration, never on every reconnect: repeated
+        resets are exactly the kind of traffic the app never sends, and on
+        2026-12-06 they did not even work. After that we only ask again every
+        :data:`_DENIED_RETRY` and tell the owner how to hand the battery over.
+        """
         if await self._async_request_access(client):
+            if self._denied:
+                _LOGGER.warning("%s: access granted again", self._base_name)
+            self._denied = False
             return True
-        if not self._access_denied.is_set() or not RESET_ON_ACCESS_DENIED:
+        if not self._access_denied.is_set():
             return False
 
-        _LOGGER.warning(
-            "%s: access denied (MST+ANE) -- resetting the password and claiming "
-            "the bus for Home Assistant (the Dometic app loses access)",
-            self._base_name,
-        )
-        self._access_denied.clear()
-        self._access_granted.clear()
-        await self._async_send(client, CMD_RESET_PASSWORD)
-        await asyncio.sleep(1.0)
-        if self._dropped.is_set():
-            _LOGGER.debug("%s: link dropped after reset; re-claim on the next connection", self._base_name)
-            return False
-        if await self._async_request_access(client):
-            _LOGGER.info("%s: password reset and re-claimed successfully", self._base_name)
-            return True
-        _LOGGER.warning("%s: still denied after reset attempt", self._base_name)
+        if RESET_ON_ACCESS_DENIED and not self._reset_used:
+            self._reset_used = True
+            _LOGGER.warning(
+                "%s: access denied (MST+ANE) -- resetting the password once to "
+                "claim the battery for Home Assistant (the Dometic app loses access)",
+                self._base_name,
+            )
+            await self._async_send(client, CMD_RESET_PASSWORD)
+            await asyncio.sleep(1.0)
+            if self._dropped.is_set():
+                _LOGGER.debug("%s: link dropped after reset", self._base_name)
+                self._denied = True
+                return False
+            if await self._async_request_access(client):
+                _LOGGER.warning("%s: password reset, battery claimed", self._base_name)
+                self._denied = False
+                return True
+
+        if not self._denied:
+            _LOGGER.error(
+                "%s: the battery refuses Home Assistant (MST+ANE): another "
+                "device holds its password, usually the Dometic app. Use "
+                "\"reset password\" in the app, then close the app completely; "
+                "Home Assistant asks again every %.0f minutes and takes over "
+                "then",
+                self._base_name,
+                _DENIED_RETRY / 60,
+            )
+        self._denied = True
         return False
 
     async def _async_request_access(self, client: BleakClientWithServiceCache) -> bool:
