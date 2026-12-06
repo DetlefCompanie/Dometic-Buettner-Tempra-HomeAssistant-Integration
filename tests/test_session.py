@@ -227,3 +227,86 @@ def test_frames_after_escape_keep_the_session(monkeypatch) -> None:
         return await asyncio.wait_for(task, 3)
 
     assert asyncio.run(scenario()) is True
+
+
+class HangingBattery(FakeBattery):
+    """A link that dies half-way: chosen GATT calls never return."""
+
+    def __init__(self, hang_on: set[str]) -> None:
+        super().__init__()
+        self.hang_on = hang_on
+
+    async def _hang(self) -> None:
+        await asyncio.Event().wait()
+
+    async def write_gatt_char(self, uuid, data, response=False) -> None:
+        if "keepalive" in self.hang_on and data == b"APP+RDN=1" and self.commands():
+            self.writes.append((uuid, bytes(data)))
+            await self._hang()
+        await super().write_gatt_char(uuid, data, response)
+
+    async def disconnect(self) -> None:
+        if "disconnect" in self.hang_on:
+            self.disconnects += 1
+            await self._hang()
+        await super().disconnect()
+
+
+def test_hung_write_ends_the_session(monkeypatch) -> None:
+    """A GATT write that never returns must not freeze the connection loop.
+
+    Seen 2026-12-06: the loop went silent for 1 h 45 min until a manual reload.
+    """
+    monkeypatch.setattr(device_mod, "_GATT_TIMEOUT", 0.2)
+    monkeypatch.setattr(device_mod, "_KEEPALIVE_INTERVAL", 0.15)
+    monkeypatch.setattr(device_mod, "_STALL_TIMEOUT", 30.0)
+    battery = HangingBattery({"keepalive"})
+    dev = _make_device(monkeypatch, battery, failed_attempts=0)
+
+    async def scenario():
+        task = asyncio.create_task(dev._async_session())
+        await asyncio.sleep(0.2)
+        battery._emit(const.NOTIFY_CHAR_UUID, bytes.fromhex("2385cf0200000000"))
+        await asyncio.wait_for(task, 3)
+
+    with pytest.raises(TimeoutError, match="timed out"):
+        asyncio.run(scenario())
+
+
+def test_hung_disconnect_does_not_block(monkeypatch) -> None:
+    monkeypatch.setattr(device_mod, "_DISCONNECT_TIMEOUT", 0.2)
+    battery = HangingBattery({"disconnect"})
+    dev = _make_device(monkeypatch, battery, failed_attempts=0)
+
+    async def scenario():
+        dev._client = battery
+        await asyncio.wait_for(dev._async_disconnect(), 2)
+
+    asyncio.run(scenario())
+    assert battery.disconnects == 1
+
+
+def test_run_loop_survives_a_hung_session(monkeypatch) -> None:
+    """After a timed-out session the loop backs off and tries again."""
+    monkeypatch.setattr(device_mod, "_CONNECT_TIMEOUT", 0.2)
+    attempts = 0
+
+    async def hanging_establish(*_a, **_kw):
+        nonlocal attempts
+        attempts += 1
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(device_mod, "establish_connection", hanging_establish)
+    ble = SimpleNamespace(address="48:02:AF:09:4B:88", name="KAE_400100_TLB100")
+    dev = device_mod.TempraBleDevice(ble, radio=asyncio.Lock())
+    delays: list[float] = []
+
+    async def fake_backoff(delay):
+        delays.append(delay)
+        if len(delays) >= 2:
+            dev._stopping = True
+
+    monkeypatch.setattr(dev, "_async_backoff", fake_backoff)
+    asyncio.run(asyncio.wait_for(dev._run(), 3))
+    assert attempts == 2
+    assert delays == [30.0, 60.0]

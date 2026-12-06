@@ -28,7 +28,8 @@ import asyncio
 import contextlib
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
+from typing import TypeVar
 
 from bleak import BleakError
 from bleak.backends.characteristic import BleakGATTCharacteristic
@@ -66,6 +67,8 @@ from .models import MEASUREMENT_KEYS, TempraState
 from .parser import FrameStream, decode_frame
 
 _LOGGER = logging.getLogger(__name__)
+
+_T = TypeVar("_T")
 
 #: Backoff after a session that failed or did not stay healthy, seconds. It
 #: doubles on every consecutive failure. The battery's BLE module (Telit TIO)
@@ -108,12 +111,31 @@ _ESCAPE_GRACE = 20.0
 #: Inbound packet the master sends when it leaves streaming mode.
 _ESCAPE = b"+++"
 
+#: Upper bounds for single BLE operations. bleak has no timeout of its own on
+#: GATT writes, notify subscriptions or disconnects, and through an ESPHome
+#: proxy such a call can wait forever when the link dies half-way. On
+#: 2026-12-06 that froze the connection loop for 1 h 45 min (16:08-17:53):
+#: no log line, no reconnect, every entity unavailable until a manual reload.
+_GATT_TIMEOUT = 10.0
+#: establish_connection() retries internally (bounded per attempt); this caps
+#: the whole call so a proxy that never hands out a slot cannot stall us.
+_CONNECT_TIMEOUT = 120.0
+_DISCONNECT_TIMEOUT = 10.0
+
 #: A node counts as a battery once it reports a plausible state of charge and
 #: pack voltage. Other bus devices (e.g. a solar regulator) do not report SoC,
 #: so this keeps us from inventing batteries for them -- while not waiting on
 #: the per-cell frames: a relayed battery sends its SoC/voltage burst and its
 #: cell burst separately, and the master may echo only one of them for a while.
 _BATTERY_FIELDS = ("soc", "voltage")
+
+
+async def _bounded(what: str, timeout: float, awaitable: Awaitable[_T]) -> _T:
+    """Await a BLE operation, but give up after ``timeout`` seconds."""
+    try:
+        return await asyncio.wait_for(awaitable, timeout=timeout)
+    except TimeoutError as err:
+        raise TimeoutError(f"{what} timed out after {timeout:.0f} s") from err
 
 
 class TempraBleDevice:
@@ -276,7 +298,11 @@ class TempraBleDevice:
                     healthy = await self._async_session()
                 except asyncio.CancelledError:
                     raise
-                except (BleakError, TimeoutError, OSError) as err:
+                except TimeoutError as err:
+                    # A BLE call that never returned: rare, and worth seeing
+                    # without debug logging (see _GATT_TIMEOUT).
+                    _LOGGER.warning("%s: session ended: %s", self._base_name, err)
+                except (BleakError, OSError) as err:
                     _LOGGER.debug("%s: session ended: %s", self._base_name, err)
                 except Exception:  # noqa: BLE001 - the loop must never die
                     _LOGGER.exception("%s: unexpected error in session", self._base_name)
@@ -334,13 +360,17 @@ class TempraBleDevice:
         self._network_seen.clear()
 
         _LOGGER.debug("%s: connecting to %s", self._base_name, self.address)
-        client = await establish_connection(
-            BleakClientWithServiceCache,
-            self._ble_device,
-            self._base_name,
-            disconnected_callback=self._on_disconnected,
-            ble_device_callback=lambda: self._ble_device,
-            use_services_cache=True,
+        client = await _bounded(
+            "connect",
+            _CONNECT_TIMEOUT,
+            establish_connection(
+                BleakClientWithServiceCache,
+                self._ble_device,
+                self._base_name,
+                disconnected_callback=self._on_disconnected,
+                ble_device_callback=lambda: self._ble_device,
+                use_services_cache=True,
+            ),
         )
         self._client = client
         # establish_connection() retries internally, and every failed attempt
@@ -354,10 +384,22 @@ class TempraBleDevice:
         if not client.is_connected:
             raise BleakError("link dropped while connecting")
 
-        await client.start_notify(NOTIFY_CHAR_UUID, self._on_notification)
-        await client.start_notify(TX_CREDITS_CHAR_UUID, self._on_notification)
+        await _bounded(
+            "subscribe to data",
+            _GATT_TIMEOUT,
+            client.start_notify(NOTIFY_CHAR_UUID, self._on_notification),
+        )
+        await _bounded(
+            "subscribe to credits",
+            _GATT_TIMEOUT,
+            client.start_notify(TX_CREDITS_CHAR_UUID, self._on_notification),
+        )
         with contextlib.suppress(BleakError):
-            await client.start_notify(TX_MTU_CHAR_UUID, self._on_notification)
+            await _bounded(
+                "subscribe to MTU",
+                _GATT_TIMEOUT,
+                client.start_notify(TX_MTU_CHAR_UUID, self._on_notification),
+            )
 
         await self._async_grant_local_credits(client)
         try:
@@ -491,8 +533,12 @@ class TempraBleDevice:
             raise BleakError("no outbound credit to send command") from err
 
         _LOGGER.debug("%s: -> %r (credits=%d)", self._base_name, command, self._remote_credits)
-        await client.write_gatt_char(
-            WRITE_CHAR_UUID, command.encode("ascii"), response=False
+        await _bounded(
+            f"write {command!r}",
+            _GATT_TIMEOUT,
+            client.write_gatt_char(
+                WRITE_CHAR_UUID, command.encode("ascii"), response=False
+            ),
         )
         self._remote_credits -= 1
         if self._remote_credits <= 0:
@@ -514,8 +560,12 @@ class TempraBleDevice:
             return
         _LOGGER.debug("%s: granting %d inbound credits", self._base_name, grant)
         try:
-            await client.write_gatt_char(
-                RX_CREDITS_CHAR_UUID, bytes([grant]), response=True
+            await _bounded(
+                "credit grant",
+                _GATT_TIMEOUT,
+                client.write_gatt_char(
+                    RX_CREDITS_CHAR_UUID, bytes([grant]), response=True
+                ),
             )
         except BleakError as err:
             _LOGGER.debug("%s: credit grant failed: %s", self._base_name, err)
@@ -527,6 +577,11 @@ class TempraBleDevice:
     ) -> None:
         try:
             await self._async_grant_local_credits(client)
+        except TimeoutError as err:
+            # A refill runs as a background task; a stuck link here must not
+            # surface as "Task exception was never retrieved". The session
+            # loop notices the dead link on its own (stall timeout).
+            _LOGGER.debug("%s: %s", self._base_name, err)
         finally:
             self._refill_pending = False
 
@@ -539,8 +594,14 @@ class TempraBleDevice:
             for uuid in (TX_MTU_CHAR_UUID, TX_CREDITS_CHAR_UUID, NOTIFY_CHAR_UUID):
                 with contextlib.suppress(BleakError, TimeoutError, OSError, KeyError, ValueError):
                     await asyncio.wait_for(client.stop_notify(uuid), timeout=2.0)
-        with contextlib.suppress(BleakError, TimeoutError, OSError):
-            await client.disconnect()
+        try:
+            await _bounded("disconnect", _DISCONNECT_TIMEOUT, client.disconnect())
+        except TimeoutError as err:
+            _LOGGER.warning(
+                "%s: %s -- the proxy may still hold the link", self._base_name, err
+            )
+        except (BleakError, OSError):
+            pass
 
     # -- callbacks ----------------------------------------------------------
 
