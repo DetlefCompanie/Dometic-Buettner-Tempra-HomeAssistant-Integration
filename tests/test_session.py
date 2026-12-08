@@ -399,3 +399,33 @@ def test_successful_reset_claims_the_battery(monkeypatch) -> None:
     assert cmds.count(b"APP+RPA") == 1
     assert b"APP+NET" in cmds
     assert not dev._denied
+
+
+def test_gaps_are_logged_once_without_debug(monkeypatch, caplog) -> None:
+    """A run of failed sessions warns once at the start and once on recovery."""
+    battery = FakeBattery()
+    dev = _make_device(monkeypatch, battery, failed_attempts=0)
+    outcomes = iter([True, False, False, False, True, True])
+
+    async def session():
+        healthy = next(outcomes)
+        if not healthy:
+            raise device_mod.BleakError("no slot")
+        return True
+
+    delays: list[float] = []
+
+    async def fake_backoff(delay):
+        delays.append(delay)
+        if len(delays) >= 6:
+            dev._stopping = True
+
+    monkeypatch.setattr(dev, "_async_session", session)
+    monkeypatch.setattr(dev, "_async_backoff", fake_backoff)
+    caplog.set_level("WARNING")
+    asyncio.run(dev._run())
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warnings) == 2
+    assert "no battery data (BLE error: no slot)" in warnings[0]
+    assert "battery data again after 3 failed connection(s)" in warnings[1]
+    assert delays[0] == device_mod._RECONNECT_DELAY == 240.0

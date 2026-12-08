@@ -90,11 +90,14 @@ _BACKOFF_MAX = 600.0
 #: ``APP+DAT`` full dump. Both are far gentler than the old 12 s / 40 s pace
 #: with a full re-handshake every 10 minutes, and the stale-disconnect bug that
 #: actually wedged the BLE module is fixed separately (see _async_session).
-#: Gap before reconnecting after a session that delivered battery data. Kept
-#: short: the master ends its streaming mode on its own every few minutes
-#: (see _ESCAPE_GRACE), and a fresh connection is the only thing that brings
-#: the stream back, so a long gap here means stale or unavailable entities.
-_RECONNECT_DELAY = 15.0
+#: Gap before reconnecting after a session that delivered battery data. The
+#: master ends its streaming mode on its own about a minute into each session
+#: (see _ESCAPE_GRACE), and only a fresh connection brings the stream back.
+#: At 15 s that meant ~48 connections an hour, far more than the app (which
+#: stays connected) ever puts on the battery's BLE module. 4 min plus the
+#: ~1 min session gives a reading about every 5 minutes -- well inside
+#: DATA_STALE_AFTER, so the entities stay available between sessions.
+_RECONNECT_DELAY = 240.0
 #: Gap before asking again after the master refused our token (MST+ANE).
 #: The battery stores exactly one password; while another device (the
 #: Dometic app) holds it, retrying faster changes nothing. On 2026-12-06 the
@@ -187,6 +190,10 @@ class TempraBleDevice:
         # to the slow _DENIED_RETRY pace.
         self._reset_used = False
         self._denied = False
+        # Why the last session ended without battery data, for the log.
+        self._fail_reason = ""
+        self._failed_in_row = 0
+        self._failing_since = 0.0
 
         # Per-node battery state.
         self._states: dict[int, TempraState] = {}
@@ -306,18 +313,19 @@ class TempraBleDevice:
         backoff = _BACKOFF_START
         while not self._stopping:
             healthy = False
+            self._fail_reason = "no battery data"
             async with self._radio:
                 try:
                     healthy = await self._async_session()
                 except asyncio.CancelledError:
                     raise
                 except TimeoutError as err:
-                    # A BLE call that never returned: rare, and worth seeing
-                    # without debug logging (see _GATT_TIMEOUT).
-                    _LOGGER.warning("%s: session ended: %s", self._base_name, err)
+                    # A BLE call that never returned (see _GATT_TIMEOUT).
+                    self._fail_reason = str(err)
                 except (BleakError, OSError) as err:
-                    _LOGGER.debug("%s: session ended: %s", self._base_name, err)
+                    self._fail_reason = f"BLE error: {err}"
                 except Exception:  # noqa: BLE001 - the loop must never die
+                    self._fail_reason = "unexpected error (see traceback)"
                     _LOGGER.exception("%s: unexpected error in session", self._base_name)
                 finally:
                     await self._async_disconnect()
@@ -340,8 +348,45 @@ class TempraBleDevice:
             else:
                 delay = backoff
                 backoff = min(backoff * 2, _BACKOFF_MAX)
-            _LOGGER.debug("%s: reconnecting in %.0f s", self._base_name, delay)
+            self._log_outcome(healthy, delay)
             await self._async_backoff(delay)
+
+    def _log_outcome(self, healthy: bool, delay: float) -> None:
+        """Make gaps in the data explainable without debug logging.
+
+        Debug output is mostly raw frames and fills the log within hours, so
+        on 2026-12-07 two 20-minute gaps could no longer be explained. Warn
+        once when data stops (with the reason) and once when it returns.
+        """
+        if healthy:
+            if self._failed_in_row:
+                _LOGGER.warning(
+                    "%s: battery data again after %d failed connection(s) "
+                    "over %.0f min",
+                    self._base_name,
+                    self._failed_in_row,
+                    (time.monotonic() - self._failing_since) / 60,
+                )
+            self._failed_in_row = 0
+            _LOGGER.debug("%s: reconnecting in %.0f s", self._base_name, delay)
+            return
+        self._failed_in_row += 1
+        if self._failed_in_row == 1:
+            self._failing_since = time.monotonic()
+            _LOGGER.warning(
+                "%s: connection brought no battery data (%s); retrying in %.0f s",
+                self._base_name,
+                self._fail_reason,
+                delay,
+            )
+        else:
+            _LOGGER.debug(
+                "%s: still no battery data (%s, attempt %d); retrying in %.0f s",
+                self._base_name,
+                self._fail_reason,
+                self._failed_in_row,
+                delay,
+            )
 
     async def _async_backoff(self, delay: float) -> None:
         """Wait before the next connection attempt; never cut short.
@@ -427,9 +472,14 @@ class TempraBleDevice:
                 "module may be stuck; power-cycling the battery resets it",
                 self._base_name,
             )
+            self._fail_reason = "no credits from the battery"
             return False
 
         if not await self._async_handshake(client):
+            if self._denied:
+                self._fail_reason = "access denied (MST+ANE)"
+            elif self._fail_reason == "no battery data":
+                self._fail_reason = "no reply to the access request"
             return False
 
         started = time.monotonic()
