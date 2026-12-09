@@ -429,3 +429,46 @@ def test_gaps_are_logged_once_without_debug(monkeypatch, caplog) -> None:
     assert "no battery data (BLE error: no slot)" in warnings[0]
     assert "battery data again after 3 failed connection(s)" in warnings[1]
     assert delays[0] == device_mod._RECONNECT_DELAY == 240.0
+
+
+class DeafOnceBattery(FakeBattery):
+    """Ignores the first access request on every link, like the real master
+    does now and then."""
+
+    def __init__(self, ignore: int = 1) -> None:
+        super().__init__()
+        self.ignore = ignore
+        self.seen = 0
+
+    async def write_gatt_char(self, uuid, data, response=False) -> None:
+        if data.startswith(b"APP+AEN"):
+            self.seen += 1
+            if self.seen <= self.ignore:
+                self.writes.append((uuid, bytes(data)))
+                return
+        await super().write_gatt_char(uuid, data, response)
+
+
+def test_unanswered_access_request_is_resent(monkeypatch, caplog) -> None:
+    monkeypatch.setattr(device_mod, "_ACCESS_RESEND_AFTER", 0.1)
+    battery = DeafOnceBattery(ignore=1)
+    dev = _make_device(monkeypatch, battery, failed_attempts=0)
+    caplog.set_level("WARNING")
+    asyncio.run(_run_session(dev, battery))
+    aen = f"APP+AEN={const.DEFAULT_AUTH_TOKEN}".encode()
+    assert battery.commands()[:3] == [aen, aen, b"APP+NET"]
+    assert any("only after sending it twice" in r.getMessage() for r in caplog.records)
+
+
+def test_access_request_sent_at_most_twice(monkeypatch) -> None:
+    monkeypatch.setattr(device_mod, "_ACCESS_RESEND_AFTER", 0.05)
+    monkeypatch.setattr(device_mod, "HANDSHAKE_REPLY_TIMEOUT", 0.1)
+    battery = DeafOnceBattery(ignore=99)
+    dev = _make_device(monkeypatch, battery, failed_attempts=0)
+
+    async def scenario():
+        return await asyncio.wait_for(dev._async_session(), 5)
+
+    assert asyncio.run(scenario()) is False
+    aen = f"APP+AEN={const.DEFAULT_AUTH_TOKEN}".encode()
+    assert battery.commands() == [aen, aen]

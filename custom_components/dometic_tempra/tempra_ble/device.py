@@ -106,6 +106,9 @@ _RECONNECT_DELAY = 240.0
 #: what the app does when it is open, and it picks the battery up within ten
 #: minutes of the other device letting go.
 _DENIED_RETRY = 600.0
+#: Resend APP+AEN once on the same link after this long without a reply
+#: (see _async_request_access).
+_ACCESS_RESEND_AFTER = 3.0
 #: How often to re-arm the realtime stream (APP+RDN=1) while connected.
 _KEEPALIVE_INTERVAL = 15.0
 #: How often to re-request a full all-battery dump (APP+DAT) while connected.
@@ -588,19 +591,42 @@ class TempraBleDevice:
         return False
 
     async def _async_request_access(self, client: BleakClientWithServiceCache) -> bool:
-        """Send APP+AEN and wait for grant/denial. True if granted."""
+        """Send APP+AEN and wait for grant/denial. True if granted.
+
+        About one access request in four goes unanswered: the BLE module
+        grants credits, takes the command, and then nothing at all comes back
+        -- while the next connection 30 s later is answered at once (debug
+        capture, 2026-12-09). If there is no reply within
+        :data:`_ACCESS_RESEND_AFTER`, send the request once more on the same
+        link instead of dropping it and reconnecting. The warning below tells
+        whether that second try is what got us in.
+        """
         self._access_granted.clear()
         self._access_denied.clear()
-        await self._async_send(client, CMD_ACCESS.format(token=self._auth_token))
+        command = CMD_ACCESS.format(token=self._auth_token)
+        await self._async_send(client, command)
+        if not await self._async_wait_access(_ACCESS_RESEND_AFTER):
+            _LOGGER.debug("%s: no reply to access request, sending it again", self._base_name)
+            await self._async_send(client, command)
+            if not await self._async_wait_access(HANDSHAKE_REPLY_TIMEOUT):
+                _LOGGER.debug("%s: no reply to access request", self._base_name)
+                return False
+            _LOGGER.warning(
+                "%s: access request answered only after sending it twice",
+                self._base_name,
+            )
+        return self._access_granted.is_set()
+
+    async def _async_wait_access(self, timeout: float) -> bool:
+        """Wait for MST+AEN or MST+ANE; False on timeout."""
         try:
             await asyncio.wait_for(
                 self._wait_either(self._access_granted, self._access_denied),
-                timeout=HANDSHAKE_REPLY_TIMEOUT,
+                timeout=timeout,
             )
         except TimeoutError:
-            _LOGGER.debug("%s: no reply to access request", self._base_name)
             return False
-        return self._access_granted.is_set()
+        return True
 
     async def _wait_either(self, a: asyncio.Event, b: asyncio.Event) -> None:
         tasks = [asyncio.ensure_future(a.wait()), asyncio.ensure_future(b.wait())]
