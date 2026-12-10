@@ -24,7 +24,7 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from .bank import BankState, compute_bank
 from .const import DOMAIN, MANUFACTURER
 from .coordinator import TempraConfigEntry, TempraCoordinator
-from .entity import TempraEntity
+from .entity import BANK_IDENTIFIER, TempraEntity
 
 #: Ampere-hours has no device class in Home Assistant.
 UNIT_AMPERE_HOUR = "Ah"
@@ -252,7 +252,7 @@ class TempraBankSensor(SensorEntity):
         self.entity_description = description
         self._attr_unique_id = f"{DOMAIN}_bank_{description.key}"
         self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, "bank")},
+            identifiers={BANK_IDENTIFIER},
             manufacturer=MANUFACTURER,
             name="Tempra battery bank",
             entry_type=None,

@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN, MANUFACTURER, MODEL
 from .coordinator import TempraCoordinator
+
+BANK_IDENTIFIER = (DOMAIN, "bank")
 
 
 class TempraEntity(CoordinatorEntity[TempraCoordinator]):
@@ -20,13 +23,26 @@ class TempraEntity(CoordinatorEntity[TempraCoordinator]):
         self._node = node
         address = coordinator.device.address
         index = coordinator.device.battery_index(node)
+        self._device_identifier = (DOMAIN, f"{address}_{node:02x}")
+        # No via_device here: passing it through DeviceInfo is deprecated and
+        # stops working in Home Assistant 2027.8. The battery is linked to the
+        # bank in the device registry instead, once both devices exist.
         self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, f"{address}_{node:02x}")},
-            via_device=(DOMAIN, "bank"),
+            identifiers={self._device_identifier},
             manufacturer=MANUFACTURER,
             model=MODEL,
             name=f"Tempra Batterie {index}" if index else coordinator.device.name,
         )
+
+    async def async_added_to_hass(self) -> None:
+        """Register the entity, then hang its battery under the bank device."""
+        await super().async_added_to_hass()
+        registry = dr.async_get(self.hass)
+        bank = registry.async_get_device(identifiers={BANK_IDENTIFIER})
+        battery = registry.async_get_device(identifiers={self._device_identifier})
+        if bank is None or battery is None or battery.via_device_id == bank.id:
+            return
+        registry.async_update_device(battery.id, via_device_id=bank.id)
 
     @property
     def _state(self):
