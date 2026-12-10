@@ -38,8 +38,15 @@ class TempraEntity(CoordinatorEntity[TempraCoordinator]):
         """Register the entity, then hang its battery under the bank device."""
         await super().async_added_to_hass()
         registry = dr.async_get(self.hass)
-        bank = registry.async_get_device(identifiers={BANK_IDENTIFIER})
-        battery = registry.async_get_device(identifiers={self._device_identifier})
+        # Look among this entry's own devices: async_get_device by identifier
+        # is deprecated as identifiers are no longer unique across entries.
+        devices = dr.async_entries_for_config_entry(
+            registry, self.coordinator.config_entry.entry_id
+        )
+        bank = next((d for d in devices if BANK_IDENTIFIER in d.identifiers), None)
+        battery = next(
+            (d for d in devices if self._device_identifier in d.identifiers), None
+        )
         if bank is None or battery is None or battery.via_device_id == bank.id:
             return
         registry.async_update_device(battery.id, via_device_id=bank.id)
