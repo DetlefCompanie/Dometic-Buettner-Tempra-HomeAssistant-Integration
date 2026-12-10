@@ -69,6 +69,16 @@ class TempraEntity(CoordinatorEntity[TempraCoordinator]):
             if changes:
                 registry.async_update_device(battery.id, **changes)
 
+    @property
+    def _state(self):
+        """Current state of this battery node, if seen."""
+        return self.coordinator.device.state(self._node)
+
+    @property
+    def available(self) -> bool:
+        """Only report values while this battery's stream is alive."""
+        return super().available and self.coordinator.device.node_available(self._node)
+
 
 def _battery_identifier(coordinator: TempraCoordinator, node: int) -> tuple[str, str]:
     """Device registry identifier of one battery node."""
@@ -79,13 +89,3 @@ def _battery_name(coordinator: TempraCoordinator, node: int) -> str:
     """Name of one battery: its 1-based position by bus address."""
     index = coordinator.device.battery_index(node)
     return f"Tempra Batterie {index}" if index else coordinator.device.name
-
-    @property
-    def _state(self):
-        """Current state of this battery node, if seen."""
-        return self.coordinator.device.state(self._node)
-
-    @property
-    def available(self) -> bool:
-        """Only report values while this battery's stream is alive."""
-        return super().available and self.coordinator.device.node_available(self._node)
