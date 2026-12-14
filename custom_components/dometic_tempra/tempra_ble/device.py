@@ -28,7 +28,8 @@ import asyncio
 import contextlib
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
+from typing import TypeVar
 
 from bleak import BleakError
 from bleak.backends.characteristic import BleakGATTCharacteristic
@@ -67,6 +68,8 @@ from .parser import FrameStream, decode_frame
 
 _LOGGER = logging.getLogger(__name__)
 
+_T = TypeVar("_T")
+
 #: Backoff after a session that failed or did not stay healthy, seconds. It
 #: doubles on every consecutive failure. The battery's BLE module (Telit TIO)
 #: wedges after enough aborted sessions -- it still accepts the link but never
@@ -87,11 +90,25 @@ _BACKOFF_MAX = 600.0
 #: ``APP+DAT`` full dump. Both are far gentler than the old 12 s / 40 s pace
 #: with a full re-handshake every 10 minutes, and the stale-disconnect bug that
 #: actually wedged the BLE module is fixed separately (see _async_session).
-#: Gap before reconnecting after a session that delivered battery data. Kept
-#: short: the master ends its streaming mode on its own every few minutes
-#: (see _ESCAPE_GRACE), and a fresh connection is the only thing that brings
-#: the stream back, so a long gap here means stale or unavailable entities.
-_RECONNECT_DELAY = 15.0
+#: Gap before reconnecting after a session that delivered battery data. The
+#: master ends its streaming mode on its own about a minute into each session
+#: (see _ESCAPE_GRACE), and only a fresh connection brings the stream back.
+#: At 15 s that meant ~48 connections an hour, far more than the app (which
+#: stays connected) ever puts on the battery's BLE module. 4 min plus the
+#: ~1 min session gives a reading about every 5 minutes -- well inside
+#: DATA_STALE_AFTER, so the entities stay available between sessions.
+_RECONNECT_DELAY = 240.0
+#: Gap before asking again after the master refused our token (MST+ANE).
+#: The battery stores exactly one password; while another device (the
+#: Dometic app) holds it, retrying faster changes nothing. On 2026-12-06 the
+#: old code reset the password on *every* refused attempt -- every 30 s at
+#: first -- and the reset never even took. Asking once every ten minutes is
+#: what the app does when it is open, and it picks the battery up within ten
+#: minutes of the other device letting go.
+_DENIED_RETRY = 600.0
+#: Resend APP+AEN once on the same link after this long without a reply
+#: (see _async_request_access).
+_ACCESS_RESEND_AFTER = 3.0
 #: How often to re-arm the realtime stream (APP+RDN=1) while connected.
 _KEEPALIVE_INTERVAL = 15.0
 #: How often to re-request a full all-battery dump (APP+DAT) while connected.
@@ -108,12 +125,31 @@ _ESCAPE_GRACE = 20.0
 #: Inbound packet the master sends when it leaves streaming mode.
 _ESCAPE = b"+++"
 
+#: Upper bounds for single BLE operations. bleak has no timeout of its own on
+#: GATT writes, notify subscriptions or disconnects, and through an ESPHome
+#: proxy such a call can wait forever when the link dies half-way. On
+#: 2026-12-06 that froze the connection loop for 1 h 45 min (16:08-17:53):
+#: no log line, no reconnect, every entity unavailable until a manual reload.
+_GATT_TIMEOUT = 10.0
+#: establish_connection() retries internally (bounded per attempt); this caps
+#: the whole call so a proxy that never hands out a slot cannot stall us.
+_CONNECT_TIMEOUT = 120.0
+_DISCONNECT_TIMEOUT = 10.0
+
 #: A node counts as a battery once it reports a plausible state of charge and
 #: pack voltage. Other bus devices (e.g. a solar regulator) do not report SoC,
 #: so this keeps us from inventing batteries for them -- while not waiting on
 #: the per-cell frames: a relayed battery sends its SoC/voltage burst and its
 #: cell burst separately, and the master may echo only one of them for a while.
 _BATTERY_FIELDS = ("soc", "voltage")
+
+
+async def _bounded(what: str, timeout: float, awaitable: Awaitable[_T]) -> _T:
+    """Await a BLE operation, but give up after ``timeout`` seconds."""
+    try:
+        return await asyncio.wait_for(awaitable, timeout=timeout)
+    except TimeoutError as err:
+        raise TimeoutError(f"{what} timed out after {timeout:.0f} s") from err
 
 
 class TempraBleDevice:
@@ -152,6 +188,15 @@ class TempraBleDevice:
         self._last_rx = 0.0  # monotonic time of the last inbound data packet
         self._last_frame = 0.0  # monotonic time of the last battery frame
         self._escape_at: float | None = None  # when the master last sent +++
+        # Password handling. APP+RPA goes out at most once per start of the
+        # integration (see _async_authenticate); _denied steers the run loop
+        # to the slow _DENIED_RETRY pace.
+        self._reset_used = False
+        self._denied = False
+        # Why the last session ended without battery data, for the log.
+        self._fail_reason = ""
+        self._failed_in_row = 0
+        self._failing_since = 0.0
 
         # Per-node battery state.
         self._states: dict[int, TempraState] = {}
@@ -271,14 +316,19 @@ class TempraBleDevice:
         backoff = _BACKOFF_START
         while not self._stopping:
             healthy = False
+            self._fail_reason = "no battery data"
             async with self._radio:
                 try:
                     healthy = await self._async_session()
                 except asyncio.CancelledError:
                     raise
-                except (BleakError, TimeoutError, OSError) as err:
-                    _LOGGER.debug("%s: session ended: %s", self._base_name, err)
+                except TimeoutError as err:
+                    # A BLE call that never returned (see _GATT_TIMEOUT).
+                    self._fail_reason = str(err)
+                except (BleakError, OSError) as err:
+                    self._fail_reason = f"BLE error: {err}"
                 except Exception:  # noqa: BLE001 - the loop must never die
+                    self._fail_reason = "unexpected error (see traceback)"
                     _LOGGER.exception("%s: unexpected error in session", self._base_name)
                 finally:
                     await self._async_disconnect()
@@ -294,11 +344,52 @@ class TempraBleDevice:
             if healthy:
                 backoff = _BACKOFF_START
                 delay = _RECONNECT_DELAY
+            elif self._denied:
+                # Refused, not broken: no point in hammering the battery.
+                backoff = _BACKOFF_START
+                delay = _DENIED_RETRY
             else:
                 delay = backoff
                 backoff = min(backoff * 2, _BACKOFF_MAX)
-            _LOGGER.debug("%s: reconnecting in %.0f s", self._base_name, delay)
+            self._log_outcome(healthy, delay)
             await self._async_backoff(delay)
+
+    def _log_outcome(self, healthy: bool, delay: float) -> None:
+        """Make gaps in the data explainable without debug logging.
+
+        Debug output is mostly raw frames and fills the log within hours, so
+        on 2026-12-07 two 20-minute gaps could no longer be explained. Warn
+        once when data stops (with the reason) and once when it returns.
+        """
+        if healthy:
+            if self._failed_in_row:
+                _LOGGER.warning(
+                    "%s: battery data again after %d failed connection(s) "
+                    "over %.0f min",
+                    self._base_name,
+                    self._failed_in_row,
+                    (time.monotonic() - self._failing_since) / 60,
+                )
+            self._failed_in_row = 0
+            _LOGGER.debug("%s: reconnecting in %.0f s", self._base_name, delay)
+            return
+        self._failed_in_row += 1
+        if self._failed_in_row == 1:
+            self._failing_since = time.monotonic()
+            _LOGGER.warning(
+                "%s: connection brought no battery data (%s); retrying in %.0f s",
+                self._base_name,
+                self._fail_reason,
+                delay,
+            )
+        else:
+            _LOGGER.debug(
+                "%s: still no battery data (%s, attempt %d); retrying in %.0f s",
+                self._base_name,
+                self._fail_reason,
+                self._failed_in_row,
+                delay,
+            )
 
     async def _async_backoff(self, delay: float) -> None:
         """Wait before the next connection attempt; never cut short.
@@ -334,13 +425,17 @@ class TempraBleDevice:
         self._network_seen.clear()
 
         _LOGGER.debug("%s: connecting to %s", self._base_name, self.address)
-        client = await establish_connection(
-            BleakClientWithServiceCache,
-            self._ble_device,
-            self._base_name,
-            disconnected_callback=self._on_disconnected,
-            ble_device_callback=lambda: self._ble_device,
-            use_services_cache=True,
+        client = await _bounded(
+            "connect",
+            _CONNECT_TIMEOUT,
+            establish_connection(
+                BleakClientWithServiceCache,
+                self._ble_device,
+                self._base_name,
+                disconnected_callback=self._on_disconnected,
+                ble_device_callback=lambda: self._ble_device,
+                use_services_cache=True,
+            ),
         )
         self._client = client
         # establish_connection() retries internally, and every failed attempt
@@ -354,10 +449,22 @@ class TempraBleDevice:
         if not client.is_connected:
             raise BleakError("link dropped while connecting")
 
-        await client.start_notify(NOTIFY_CHAR_UUID, self._on_notification)
-        await client.start_notify(TX_CREDITS_CHAR_UUID, self._on_notification)
+        await _bounded(
+            "subscribe to data",
+            _GATT_TIMEOUT,
+            client.start_notify(NOTIFY_CHAR_UUID, self._on_notification),
+        )
+        await _bounded(
+            "subscribe to credits",
+            _GATT_TIMEOUT,
+            client.start_notify(TX_CREDITS_CHAR_UUID, self._on_notification),
+        )
         with contextlib.suppress(BleakError):
-            await client.start_notify(TX_MTU_CHAR_UUID, self._on_notification)
+            await _bounded(
+                "subscribe to MTU",
+                _GATT_TIMEOUT,
+                client.start_notify(TX_MTU_CHAR_UUID, self._on_notification),
+            )
 
         await self._async_grant_local_credits(client)
         try:
@@ -368,9 +475,14 @@ class TempraBleDevice:
                 "module may be stuck; power-cycling the battery resets it",
                 self._base_name,
             )
+            self._fail_reason = "no credits from the battery"
             return False
 
         if not await self._async_handshake(client):
+            if self._denied:
+                self._fail_reason = "access denied (MST+ANE)"
+            elif self._fail_reason == "no battery data":
+                self._fail_reason = "no reply to the access request"
             return False
 
         started = time.monotonic()
@@ -430,44 +542,91 @@ class TempraBleDevice:
         return True
 
     async def _async_authenticate(self, client: BleakClientWithServiceCache) -> bool:
-        """Claim access, resetting the stored password if the master denies it."""
+        """Claim access, resetting the stored password at most once per start.
+
+        The battery stores one password. If another device (the Dometic app)
+        holds it, the master answers MST+ANE. We then send APP+RPA -- but only
+        once per start of the integration, never on every reconnect: repeated
+        resets are exactly the kind of traffic the app never sends, and on
+        2026-12-06 they did not even work. After that we only ask again every
+        :data:`_DENIED_RETRY` and tell the owner how to hand the battery over.
+        """
         if await self._async_request_access(client):
+            if self._denied:
+                _LOGGER.warning("%s: access granted again", self._base_name)
+            self._denied = False
             return True
-        if not self._access_denied.is_set() or not RESET_ON_ACCESS_DENIED:
+        if not self._access_denied.is_set():
             return False
 
-        _LOGGER.warning(
-            "%s: access denied (MST+ANE) -- resetting the password and claiming "
-            "the bus for Home Assistant (the Dometic app loses access)",
-            self._base_name,
-        )
-        self._access_denied.clear()
-        self._access_granted.clear()
-        await self._async_send(client, CMD_RESET_PASSWORD)
-        await asyncio.sleep(1.0)
-        if self._dropped.is_set():
-            _LOGGER.debug("%s: link dropped after reset; re-claim on the next connection", self._base_name)
-            return False
-        if await self._async_request_access(client):
-            _LOGGER.info("%s: password reset and re-claimed successfully", self._base_name)
-            return True
-        _LOGGER.warning("%s: still denied after reset attempt", self._base_name)
+        if RESET_ON_ACCESS_DENIED and not self._reset_used:
+            self._reset_used = True
+            _LOGGER.warning(
+                "%s: access denied (MST+ANE) -- resetting the password once to "
+                "claim the battery for Home Assistant (the Dometic app loses access)",
+                self._base_name,
+            )
+            await self._async_send(client, CMD_RESET_PASSWORD)
+            await asyncio.sleep(1.0)
+            if self._dropped.is_set():
+                _LOGGER.debug("%s: link dropped after reset", self._base_name)
+                self._denied = True
+                return False
+            if await self._async_request_access(client):
+                _LOGGER.warning("%s: password reset, battery claimed", self._base_name)
+                self._denied = False
+                return True
+
+        if not self._denied:
+            _LOGGER.error(
+                "%s: the battery refuses Home Assistant (MST+ANE): another "
+                "device holds its password, usually the Dometic app. Use "
+                "\"reset password\" in the app, then close the app completely; "
+                "Home Assistant asks again every %.0f minutes and takes over "
+                "then",
+                self._base_name,
+                _DENIED_RETRY / 60,
+            )
+        self._denied = True
         return False
 
     async def _async_request_access(self, client: BleakClientWithServiceCache) -> bool:
-        """Send APP+AEN and wait for grant/denial. True if granted."""
+        """Send APP+AEN and wait for grant/denial. True if granted.
+
+        About one access request in four goes unanswered: the BLE module
+        grants credits, takes the command, and then nothing at all comes back
+        -- while the next connection 30 s later is answered at once (debug
+        capture, 2026-12-09). If there is no reply within
+        :data:`_ACCESS_RESEND_AFTER`, send the request once more on the same
+        link instead of dropping it and reconnecting. The warning below tells
+        whether that second try is what got us in.
+        """
         self._access_granted.clear()
         self._access_denied.clear()
-        await self._async_send(client, CMD_ACCESS.format(token=self._auth_token))
+        command = CMD_ACCESS.format(token=self._auth_token)
+        await self._async_send(client, command)
+        if not await self._async_wait_access(_ACCESS_RESEND_AFTER):
+            _LOGGER.debug("%s: no reply to access request, sending it again", self._base_name)
+            await self._async_send(client, command)
+            if not await self._async_wait_access(HANDSHAKE_REPLY_TIMEOUT):
+                _LOGGER.debug("%s: no reply to access request", self._base_name)
+                return False
+            _LOGGER.warning(
+                "%s: access request answered only after sending it twice",
+                self._base_name,
+            )
+        return self._access_granted.is_set()
+
+    async def _async_wait_access(self, timeout: float) -> bool:
+        """Wait for MST+AEN or MST+ANE; False on timeout."""
         try:
             await asyncio.wait_for(
                 self._wait_either(self._access_granted, self._access_denied),
-                timeout=HANDSHAKE_REPLY_TIMEOUT,
+                timeout=timeout,
             )
         except TimeoutError:
-            _LOGGER.debug("%s: no reply to access request", self._base_name)
             return False
-        return self._access_granted.is_set()
+        return True
 
     async def _wait_either(self, a: asyncio.Event, b: asyncio.Event) -> None:
         tasks = [asyncio.ensure_future(a.wait()), asyncio.ensure_future(b.wait())]
@@ -491,8 +650,12 @@ class TempraBleDevice:
             raise BleakError("no outbound credit to send command") from err
 
         _LOGGER.debug("%s: -> %r (credits=%d)", self._base_name, command, self._remote_credits)
-        await client.write_gatt_char(
-            WRITE_CHAR_UUID, command.encode("ascii"), response=False
+        await _bounded(
+            f"write {command!r}",
+            _GATT_TIMEOUT,
+            client.write_gatt_char(
+                WRITE_CHAR_UUID, command.encode("ascii"), response=False
+            ),
         )
         self._remote_credits -= 1
         if self._remote_credits <= 0:
@@ -514,8 +677,12 @@ class TempraBleDevice:
             return
         _LOGGER.debug("%s: granting %d inbound credits", self._base_name, grant)
         try:
-            await client.write_gatt_char(
-                RX_CREDITS_CHAR_UUID, bytes([grant]), response=True
+            await _bounded(
+                "credit grant",
+                _GATT_TIMEOUT,
+                client.write_gatt_char(
+                    RX_CREDITS_CHAR_UUID, bytes([grant]), response=True
+                ),
             )
         except BleakError as err:
             _LOGGER.debug("%s: credit grant failed: %s", self._base_name, err)
@@ -527,6 +694,11 @@ class TempraBleDevice:
     ) -> None:
         try:
             await self._async_grant_local_credits(client)
+        except TimeoutError as err:
+            # A refill runs as a background task; a stuck link here must not
+            # surface as "Task exception was never retrieved". The session
+            # loop notices the dead link on its own (stall timeout).
+            _LOGGER.debug("%s: %s", self._base_name, err)
         finally:
             self._refill_pending = False
 
@@ -539,8 +711,14 @@ class TempraBleDevice:
             for uuid in (TX_MTU_CHAR_UUID, TX_CREDITS_CHAR_UUID, NOTIFY_CHAR_UUID):
                 with contextlib.suppress(BleakError, TimeoutError, OSError, KeyError, ValueError):
                     await asyncio.wait_for(client.stop_notify(uuid), timeout=2.0)
-        with contextlib.suppress(BleakError, TimeoutError, OSError):
-            await client.disconnect()
+        try:
+            await _bounded("disconnect", _DISCONNECT_TIMEOUT, client.disconnect())
+        except TimeoutError as err:
+            _LOGGER.warning(
+                "%s: %s -- the proxy may still hold the link", self._base_name, err
+            )
+        except (BleakError, OSError):
+            pass
 
     # -- callbacks ----------------------------------------------------------
 

@@ -227,3 +227,248 @@ def test_frames_after_escape_keep_the_session(monkeypatch) -> None:
         return await asyncio.wait_for(task, 3)
 
     assert asyncio.run(scenario()) is True
+
+
+class HangingBattery(FakeBattery):
+    """A link that dies half-way: chosen GATT calls never return."""
+
+    def __init__(self, hang_on: set[str]) -> None:
+        super().__init__()
+        self.hang_on = hang_on
+
+    async def _hang(self) -> None:
+        await asyncio.Event().wait()
+
+    async def write_gatt_char(self, uuid, data, response=False) -> None:
+        if "keepalive" in self.hang_on and data == b"APP+RDN=1" and self.commands():
+            self.writes.append((uuid, bytes(data)))
+            await self._hang()
+        await super().write_gatt_char(uuid, data, response)
+
+    async def disconnect(self) -> None:
+        if "disconnect" in self.hang_on:
+            self.disconnects += 1
+            await self._hang()
+        await super().disconnect()
+
+
+def test_hung_write_ends_the_session(monkeypatch) -> None:
+    """A GATT write that never returns must not freeze the connection loop.
+
+    Seen 2026-12-06: the loop went silent for 1 h 45 min until a manual reload.
+    """
+    monkeypatch.setattr(device_mod, "_GATT_TIMEOUT", 0.2)
+    monkeypatch.setattr(device_mod, "_KEEPALIVE_INTERVAL", 0.15)
+    monkeypatch.setattr(device_mod, "_STALL_TIMEOUT", 30.0)
+    battery = HangingBattery({"keepalive"})
+    dev = _make_device(monkeypatch, battery, failed_attempts=0)
+
+    async def scenario():
+        task = asyncio.create_task(dev._async_session())
+        await asyncio.sleep(0.2)
+        battery._emit(const.NOTIFY_CHAR_UUID, bytes.fromhex("2385cf0200000000"))
+        await asyncio.wait_for(task, 3)
+
+    with pytest.raises(TimeoutError, match="timed out"):
+        asyncio.run(scenario())
+
+
+def test_hung_disconnect_does_not_block(monkeypatch) -> None:
+    monkeypatch.setattr(device_mod, "_DISCONNECT_TIMEOUT", 0.2)
+    battery = HangingBattery({"disconnect"})
+    dev = _make_device(monkeypatch, battery, failed_attempts=0)
+
+    async def scenario():
+        dev._client = battery
+        await asyncio.wait_for(dev._async_disconnect(), 2)
+
+    asyncio.run(scenario())
+    assert battery.disconnects == 1
+
+
+def test_run_loop_survives_a_hung_session(monkeypatch) -> None:
+    """After a timed-out session the loop backs off and tries again."""
+    monkeypatch.setattr(device_mod, "_CONNECT_TIMEOUT", 0.2)
+    attempts = 0
+
+    async def hanging_establish(*_a, **_kw):
+        nonlocal attempts
+        attempts += 1
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(device_mod, "establish_connection", hanging_establish)
+    ble = SimpleNamespace(address="48:02:AF:09:4B:88", name="KAE_400100_TLB100")
+    dev = device_mod.TempraBleDevice(ble, radio=asyncio.Lock())
+    delays: list[float] = []
+
+    async def fake_backoff(delay):
+        delays.append(delay)
+        if len(delays) >= 2:
+            dev._stopping = True
+
+    monkeypatch.setattr(dev, "_async_backoff", fake_backoff)
+    asyncio.run(asyncio.wait_for(dev._run(), 3))
+    assert attempts == 2
+    assert delays == [30.0, 60.0]
+
+
+class OwnedBattery(FakeBattery):
+    """A battery whose password belongs to another device (the Dometic app)."""
+
+    def __init__(self, reset_works: bool = False) -> None:
+        super().__init__()
+        self.reset_works = reset_works
+        self.owned = True
+
+    async def write_gatt_char(self, uuid, data, response=False) -> None:
+        if data == b"APP+RPA":
+            self.writes.append((uuid, bytes(data)))
+            if self.reset_works:
+                self.owned = False
+            self._emit(const.NOTIFY_CHAR_UUID, b"+++")
+            return
+        if data.startswith(b"APP+AEN") and self.owned:
+            self.writes.append((uuid, bytes(data)))
+            self._emit(const.NOTIFY_CHAR_UUID, b"MST+ANE")
+            return
+        await super().write_gatt_char(uuid, data, response)
+
+
+def _fast_reset(monkeypatch) -> None:
+    real_sleep = asyncio.sleep
+
+    async def quick_sleep(delay, *a, **kw):
+        await real_sleep(min(delay, 0.01), *a, **kw)
+
+    monkeypatch.setattr(device_mod.asyncio, "sleep", quick_sleep)
+
+
+def test_password_reset_only_once_per_start(monkeypatch) -> None:
+    """A refused token triggers APP+RPA once, never again on later reconnects."""
+    _fast_reset(monkeypatch)
+    battery = OwnedBattery()
+    dev = _make_device(monkeypatch, battery, failed_attempts=0)
+
+    async def scenario():
+        for _ in range(4):
+            battery.is_connected = True
+            assert await asyncio.wait_for(dev._async_session(), 5) is False
+            await dev._async_disconnect()
+
+    asyncio.run(scenario())
+    assert battery.commands().count(b"APP+RPA") == 1
+    assert battery.commands().count(f"APP+AEN={const.DEFAULT_AUTH_TOKEN}".encode()) == 5
+    assert b"APP+NET" not in battery.commands()
+    assert dev._denied
+
+
+def test_refused_access_retries_slowly(monkeypatch) -> None:
+    """While refused, the loop waits _DENIED_RETRY instead of the backoff."""
+    battery = OwnedBattery()
+    dev = _make_device(monkeypatch, battery, failed_attempts=0)
+    delays: list[float] = []
+
+    async def refused_session():
+        dev._denied = True
+        return False
+
+    async def fake_backoff(delay):
+        delays.append(delay)
+        if len(delays) >= 3:
+            dev._stopping = True
+
+    monkeypatch.setattr(dev, "_async_session", refused_session)
+    monkeypatch.setattr(dev, "_async_backoff", fake_backoff)
+    asyncio.run(dev._run())
+    assert delays == [device_mod._DENIED_RETRY] * 3
+
+
+def test_successful_reset_claims_the_battery(monkeypatch) -> None:
+    battery = OwnedBattery(reset_works=True)
+    dev = _make_device(monkeypatch, battery, failed_attempts=0)
+
+    async def scenario():
+        task = asyncio.create_task(dev._async_session())
+        await asyncio.sleep(1.5)  # past the 1 s pause after APP+RPA
+        battery.is_connected = False
+        dev._on_disconnected(battery)
+        return await asyncio.wait_for(task, 5)
+
+    asyncio.run(scenario())
+    cmds = battery.commands()
+    assert cmds.count(b"APP+RPA") == 1
+    assert b"APP+NET" in cmds
+    assert not dev._denied
+
+
+def test_gaps_are_logged_once_without_debug(monkeypatch, caplog) -> None:
+    """A run of failed sessions warns once at the start and once on recovery."""
+    battery = FakeBattery()
+    dev = _make_device(monkeypatch, battery, failed_attempts=0)
+    outcomes = iter([True, False, False, False, True, True])
+
+    async def session():
+        healthy = next(outcomes)
+        if not healthy:
+            raise device_mod.BleakError("no slot")
+        return True
+
+    delays: list[float] = []
+
+    async def fake_backoff(delay):
+        delays.append(delay)
+        if len(delays) >= 6:
+            dev._stopping = True
+
+    monkeypatch.setattr(dev, "_async_session", session)
+    monkeypatch.setattr(dev, "_async_backoff", fake_backoff)
+    caplog.set_level("WARNING")
+    asyncio.run(dev._run())
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warnings) == 2
+    assert "no battery data (BLE error: no slot)" in warnings[0]
+    assert "battery data again after 3 failed connection(s)" in warnings[1]
+    assert delays[0] == device_mod._RECONNECT_DELAY == 240.0
+
+
+class DeafOnceBattery(FakeBattery):
+    """Ignores the first access request on every link, like the real master
+    does now and then."""
+
+    def __init__(self, ignore: int = 1) -> None:
+        super().__init__()
+        self.ignore = ignore
+        self.seen = 0
+
+    async def write_gatt_char(self, uuid, data, response=False) -> None:
+        if data.startswith(b"APP+AEN"):
+            self.seen += 1
+            if self.seen <= self.ignore:
+                self.writes.append((uuid, bytes(data)))
+                return
+        await super().write_gatt_char(uuid, data, response)
+
+
+def test_unanswered_access_request_is_resent(monkeypatch, caplog) -> None:
+    monkeypatch.setattr(device_mod, "_ACCESS_RESEND_AFTER", 0.1)
+    battery = DeafOnceBattery(ignore=1)
+    dev = _make_device(monkeypatch, battery, failed_attempts=0)
+    caplog.set_level("WARNING")
+    asyncio.run(_run_session(dev, battery))
+    aen = f"APP+AEN={const.DEFAULT_AUTH_TOKEN}".encode()
+    assert battery.commands()[:3] == [aen, aen, b"APP+NET"]
+    assert any("only after sending it twice" in r.getMessage() for r in caplog.records)
+
+
+def test_access_request_sent_at_most_twice(monkeypatch) -> None:
+    monkeypatch.setattr(device_mod, "_ACCESS_RESEND_AFTER", 0.05)
+    monkeypatch.setattr(device_mod, "HANDSHAKE_REPLY_TIMEOUT", 0.1)
+    battery = DeafOnceBattery(ignore=99)
+    dev = _make_device(monkeypatch, battery, failed_attempts=0)
+
+    async def scenario():
+        return await asyncio.wait_for(dev._async_session(), 5)
+
+    assert asyncio.run(scenario()) is False
+    aen = f"APP+AEN={const.DEFAULT_AUTH_TOKEN}".encode()
+    assert battery.commands() == [aen, aen]
