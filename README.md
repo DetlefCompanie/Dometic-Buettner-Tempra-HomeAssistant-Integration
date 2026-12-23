@@ -6,7 +6,7 @@
 [![release](https://img.shields.io/github/v/release/omc69/Dometic-Buettner-Tempra-HomeAssistant-Integration)](https://github.com/omc69/Dometic-Buettner-Tempra-HomeAssistant-Integration/releases)
 [![validate](https://github.com/omc69/Dometic-Buettner-Tempra-HomeAssistant-Integration/actions/workflows/validate.yml/badge.svg)](https://github.com/omc69/Dometic-Buettner-Tempra-HomeAssistant-Integration/actions/workflows/validate.yml)
 
-Reads **Dometic Büttner Tempra TLB150** LiFePO₄ batteries over Bluetooth LE and
+Reads **Dometic Büttner Tempra** LiFePO₄ batteries (TLB100, TLB120, TLB150 — tested on TLB100 and TLB150) over Bluetooth LE and
 exposes them as native Home Assistant sensors. No MQTT broker, no add-on, no
 cloud — the integration talks to the battery directly through Home Assistant's
 own Bluetooth stack.
@@ -23,7 +23,7 @@ The BLE protocol was reverse engineered from HCI traces; the full write-up is in
 | Power | W | derived as `voltage × current` — the battery does not transmit it, and the Dometic app computes it the same way |
 | Battery | % | state of charge |
 | State of health | % | diagnostic |
-| Rated capacity | Ah | diagnostic, 150 Ah on a TLB150 |
+| Rated capacity | Ah | diagnostic, e.g. 100 Ah on a TLB100, 150 Ah on a TLB150 |
 | Cell 1–4 voltage | mV | diagnostic, useful for spotting drift in the 4S pack |
 
 ### Battery bank
@@ -99,7 +99,8 @@ needed.
 Each battery is its own config entry, so a bank of two, three, or more is just
 that many entries — nothing in the integration assumes a count.
 
-Batteries advertise as `KAA_<serial>_TLB150` and are discovered automatically;
+Batteries advertise as `KAA_<serial>_TLB150` or `KAE_<serial>_TLB100` and are
+discovered automatically;
 **Settings → Devices & Services** offers them as they appear. **Add integration
 → Dometic Büttner Tempra** then gives you two ways in:
 
@@ -118,7 +119,7 @@ history, and every dashboard reference.
 
 ## The one-connection rule
 
-A TLB150 accepts **exactly one BLE connection at a time**. That has practical
+A Tempra battery accepts **exactly one BLE connection at a time**. That has practical
 consequences:
 
 - While Home Assistant is connected, the **Dometic phone app cannot connect**,

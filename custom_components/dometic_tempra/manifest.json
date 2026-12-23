@@ -3,7 +3,11 @@
   "name": "Dometic Büttner Tempra",
   "bluetooth": [
     {
-      "local_name": "KAA_*_TLB150",
+      "local_name": "KAA_*_TLB1*",
+      "connectable": true
+    },
+    {
+      "local_name": "KAE_*_TLB1*",
       "connectable": true
     }
   ],

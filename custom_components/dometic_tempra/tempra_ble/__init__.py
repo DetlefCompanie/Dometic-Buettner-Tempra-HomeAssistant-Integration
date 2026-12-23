@@ -1,4 +1,4 @@
-"""Standalone BLE protocol layer for the Dometic Büttner Tempra TLB150.
+"""Standalone BLE protocol layer for the Dometic Büttner Tempra (TLB100-TLB150).
 
 Deliberately free of Home Assistant imports so it can be exercised from the
 command line (see ``tools/tempra_dump.py``) and unit tested without a HA test
@@ -19,7 +19,12 @@ from .const import (
     UNDECODED_COMMANDS,
     WRITE_CHAR_UUID,
 )
-from .identity import normalize_address, serial_from_name
+from .identity import (
+    model_from_capacity,
+    model_from_name,
+    normalize_address,
+    serial_from_name,
+)
 from .models import MEASUREMENT_KEYS, TempraState
 from .parser import Frame, FrameStream, decode_frame
 
@@ -36,5 +41,7 @@ __all__ = [
     "TempraState",
     "decode_frame",
     "normalize_address",
+    "model_from_capacity",
+    "model_from_name",
     "serial_from_name",
 ]

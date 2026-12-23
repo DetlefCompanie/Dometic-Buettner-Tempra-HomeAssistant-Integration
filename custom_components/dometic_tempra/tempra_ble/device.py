@@ -233,6 +233,11 @@ class TempraBleDevice:
         return self._base_name
 
     @property
+    def advertised_name(self) -> str | None:
+        """Local name the bus master advertises, e.g. ``KAE_400100_TLB100``."""
+        return self._ble_device.name
+
+    @property
     def battery_nodes(self) -> list[int]:
         """Bus addresses that have identified themselves as batteries, sorted."""
         return sorted(self._battery_nodes)

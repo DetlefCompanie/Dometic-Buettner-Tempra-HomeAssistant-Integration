@@ -9,7 +9,8 @@ from homeassistant.const import Platform
 DOMAIN: Final = "dometic_tempra"
 
 MANUFACTURER: Final = "Dometic / Büttner Elektronik"
-MODEL: Final = "Tempra TLB150"
+#: Fallback when neither the advertised name nor the capacity tells the model.
+MODEL: Final = "Tempra"
 
 CONF_AUTH_TOKEN: Final = "auth_token"
 

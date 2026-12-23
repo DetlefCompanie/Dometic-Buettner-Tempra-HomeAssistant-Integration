@@ -22,7 +22,7 @@
           "name": "Name (optional)"
         },
         "data_description": {
-          "name": "Leave empty to use the battery's advertised name, such as KAA_502048_TLB150."
+          "name": "Leave empty to use the battery's advertised name, such as KAE_400100_TLB100 or KAA_502048_TLB150."
         }
       },
       "confirm": {

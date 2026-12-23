@@ -12,7 +12,13 @@ sys.path.insert(
     str(Path(__file__).resolve().parents[1] / "custom_components" / "dometic_tempra"),
 )
 
-from tempra_ble.identity import normalize_address, serial_from_name  # noqa: E402
+from tempra_ble.const import LOCAL_NAME_PATTERN  # noqa: E402
+from tempra_ble.identity import (  # noqa: E402
+    model_from_capacity,
+    model_from_name,
+    normalize_address,
+    serial_from_name,
+)
 
 
 @pytest.mark.parametrize(
@@ -22,7 +28,10 @@ from tempra_ble.identity import normalize_address, serial_from_name  # noqa: E40
         ("KAA_502269_TLB150", "502269"),
         ("  KAA_502048_TLB150  ", "502048"),
         ("kaa_502048_tlb150", "502048"),
-        ("KAA_502048_TLB100", None),
+        ("KAE_400100_TLB100", "400100"),
+        ("KAA_502048_TLB100", "502048"),
+        ("KAA_502048_TLB200", None),
+        ("XYZ_502048_TLB150", None),
         ("SomethingElse", None),
         (None, None),
         ("", None),
@@ -64,3 +73,42 @@ def test_normalize_address_accepts_what_people_paste(value: str) -> None:
 def test_normalize_address_rejects_the_rest(value: str | None) -> None:
     """Anything that is not a MAC becomes a form error, not a broken entry."""
     assert normalize_address(value) is None
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("KAE_400100_TLB100", "TLB100"),
+        ("KAA_502048_TLB150", "TLB150"),
+        ("kae_400100_tlb100", "TLB100"),
+        ("Tempra Akku 1", None),
+        (None, None),
+    ],
+)
+def test_model_from_name(name: str | None, expected: str | None) -> None:
+    """The model is the last part of the advertised name."""
+    assert model_from_name(name) == expected
+
+
+def test_model_from_capacity() -> None:
+    """A relayed battery's model follows from its rated capacity."""
+    assert model_from_capacity(100) == "TLB100"
+    assert model_from_capacity(150) == "TLB150"
+    assert model_from_capacity(None) is None
+    assert model_from_capacity(42) is None
+
+
+@pytest.mark.parametrize(
+    ("name", "matches"),
+    [
+        ("KAE_400100_TLB100", True),
+        ("KAA_502048_TLB150", True),
+        ("KAA_502048_TLB120", True),
+        ("SomethingElse", False),
+    ],
+)
+def test_discovery_pattern(name: str, matches: bool) -> None:
+    """Both known models are offered in the config flow."""
+    from fnmatch import fnmatch
+
+    assert fnmatch(name, LOCAL_NAME_PATTERN) is matches
