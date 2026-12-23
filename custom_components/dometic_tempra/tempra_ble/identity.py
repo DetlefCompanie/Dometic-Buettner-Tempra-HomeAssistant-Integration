@@ -8,8 +8,13 @@ from __future__ import annotations
 
 import re
 
-#: ``KAA_502048_TLB150`` -> ``502048``
-_SERIAL_RE = re.compile(r"^KAA_(?P<serial>[^_]+)_TLB150$", re.IGNORECASE)
+#: ``KAA_502048_TLB150`` -> serial ``502048``, model ``TLB150``;
+#: ``KAE_400100_TLB100`` -> serial ``400100``, model ``TLB100``.
+_NAME_RE = re.compile(
+    r"^KA[A-Z]_(?P<serial>[^_]+)_(?P<model>TLB1\d\d)$", re.IGNORECASE
+)
+#: Rated capacities of the Tempra models, in Ah.
+_MODEL_BY_CAPACITY = {100: "TLB100", 120: "TLB120", 150: "TLB150"}
 
 _NON_HEX_RE = re.compile(r"[^0-9A-Fa-f]")
 _MAC_RE = re.compile(r"^[0-9A-F]{12}$")
@@ -19,8 +24,21 @@ def serial_from_name(name: str | None) -> str | None:
     """Extract the serial number from an advertised local name."""
     if not name:
         return None
-    match = _SERIAL_RE.match(name.strip())
+    match = _NAME_RE.match(name.strip())
     return match.group("serial") if match else None
+
+
+def model_from_name(name: str | None) -> str | None:
+    """Extract the model (``TLB100``, ``TLB150``, ...) from an advertised name."""
+    if not name:
+        return None
+    match = _NAME_RE.match(name.strip())
+    return match.group("model").upper() if match else None
+
+
+def model_from_capacity(capacity_ah: int | None) -> str | None:
+    """Model of a battery by the rated capacity it reports, if known."""
+    return _MODEL_BY_CAPACITY.get(capacity_ah) if capacity_ah else None
 
 
 def normalize_address(value: str | None) -> str | None:

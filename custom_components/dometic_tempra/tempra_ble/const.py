@@ -68,8 +68,10 @@ REPLY_WAIT: Final = "MST+WAI"
 
 # --- Advertising -----------------------------------------------------------
 
-#: Advertised local name, ``KAA_<serial>_TLB150``.
-LOCAL_NAME_PATTERN: Final = "KAA_*_TLB150"
+#: Advertised local name, ``<prefix>_<serial>_TLB<capacity>``: seen as
+#: ``KAA_502048_TLB150`` and ``KAE_400100_TLB100``. The TLB100, TLB120 and
+#: TLB150 share one manual and, as far as tested, one BLE protocol.
+LOCAL_NAME_PATTERN: Final = "KA?_*_TLB1[0-9][0-9]"
 
 # --- Handshake -------------------------------------------------------------
 

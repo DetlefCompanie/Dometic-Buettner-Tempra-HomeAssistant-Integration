@@ -8,6 +8,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN, MANUFACTURER, MODEL
 from .coordinator import TempraCoordinator
+from .tempra_ble import model_from_capacity, model_from_name
 
 BANK_IDENTIFIER = (DOMAIN, "bank")
 
@@ -34,7 +35,7 @@ class TempraEntity(CoordinatorEntity[TempraCoordinator]):
         return DeviceInfo(
             identifiers={self._device_identifier},
             manufacturer=MANUFACTURER,
-            model=MODEL,
+            model=_battery_model(self.coordinator, self._node),
             name=_battery_name(self.coordinator, self._node),
         )
 
@@ -64,6 +65,9 @@ class TempraEntity(CoordinatorEntity[TempraCoordinator]):
             name = _battery_name(coordinator, node)
             if battery.name != name:
                 changes["name"] = name
+            model = _battery_model(coordinator, node)
+            if battery.model != model:
+                changes["model"] = model
             if bank is not None and battery.via_device_id != bank.id:
                 changes["via_device_id"] = bank.id
             if changes:
@@ -83,6 +87,18 @@ class TempraEntity(CoordinatorEntity[TempraCoordinator]):
 def _battery_identifier(coordinator: TempraCoordinator, node: int) -> tuple[str, str]:
     """Device registry identifier of one battery node."""
     return (DOMAIN, f"{coordinator.device.address}_{node:02x}")
+
+
+def _battery_model(coordinator: TempraCoordinator, node: int) -> str:
+    """Model of one battery: by its rated capacity, else by the master's name.
+
+    Only the bus master advertises; a relayed sibling can be a different
+    size, so its own capacity reading is the better source once it is in.
+    """
+    state = coordinator.device.state(node)
+    model = model_from_capacity(state.capacity_ah if state else None)
+    model = model or model_from_name(coordinator.device.advertised_name)
+    return f"Tempra {model}" if model else MODEL
 
 
 def _battery_name(coordinator: TempraCoordinator, node: int) -> str:

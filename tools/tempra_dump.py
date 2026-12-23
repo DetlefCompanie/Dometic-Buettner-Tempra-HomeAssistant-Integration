@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Connect to a Tempra TLB150 and dump its telemetry stream.
+"""Connect to a Tempra battery (TLB100-TLB150) and dump its telemetry stream.
 
 Standalone companion to the integration: it reuses the exact same protocol
 layer but runs outside Home Assistant, which is what you want when working on
