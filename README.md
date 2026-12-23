@@ -42,6 +42,13 @@ aggregates them:
 | Cell spread | mV | diagnostic, widest gap between any two cells in the bank — the number worth watching on LiFePO₄ |
 | Batteries reporting | | diagnostic, how many of the configured batteries answered |
 
+The bank device also carries a diagnostic **Bluetooth module stuck** binary
+sensor (problem class). It turns on when the battery accepts the connection
+but stops answering on three connections in a row — no credits, or no reply
+to the access request. Only a power cycle of the battery clears that, so a
+Repairs issue says so too; both clear themselves once the battery answers
+again. Use the binary sensor to send yourself a notification.
+
 Aggregates cover the batteries currently reporting, so one battery missing a
 turn skews nothing silently — "Batteries reporting" says how many went in.
 
@@ -133,6 +140,12 @@ a larger bank, an ESPHome Bluetooth proxy near the batteries takes the load off
 the host adapter and usually settles it.
 
 ## Troubleshooting
+
+**Bluetooth module stuck** (log: *"its BLE module is stuck; power-cycling the
+battery resets it"*): the battery's Telit BLE module occasionally wedges —
+seen after about two weeks of reconnects every 5 minutes, which is why the
+integration now reconnects only every ~10 minutes. Switch the battery off,
+wait ~30 s, switch it on again; data returns with the next connection.
 
 Turn on debug logging:
 

@@ -7,6 +7,7 @@ import logging
 from homeassistant.components import bluetooth
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 
 from .const import DOMAIN
@@ -44,6 +45,8 @@ class TempraCoordinator(DataUpdateCoordinator[None]):
         )
         self.device = device
         self._unsubscribers: list[CALLBACK_TYPE] = []
+        self._issue_id = f"ble_module_stuck_{entry.entry_id}"
+        self._stuck_reported = False
 
     @property
     def available(self) -> bool:
@@ -68,11 +71,37 @@ class TempraCoordinator(DataUpdateCoordinator[None]):
         while self._unsubscribers:
             self._unsubscribers.pop()()
         await self.device.async_stop()
+        ir.async_delete_issue(self.hass, DOMAIN, self._issue_id)
 
     @callback
     def _handle_state(self) -> None:
         """Publish an update pushed from the BLE layer."""
+        self._update_stuck_issue()
         self.async_set_updated_data(None)
+
+    @callback
+    def _update_stuck_issue(self) -> None:
+        """Raise a Repairs issue while the BLE module is stuck, then drop it.
+
+        Only a power cycle of the battery helps, which Home Assistant cannot
+        do, so the owner has to be told in plain words what to do.
+        """
+        stuck = self.device.ble_module_stuck
+        if stuck == self._stuck_reported:
+            return
+        self._stuck_reported = stuck
+        if stuck:
+            ir.async_create_issue(
+                self.hass,
+                DOMAIN,
+                self._issue_id,
+                is_fixable=False,
+                severity=ir.IssueSeverity.ERROR,
+                translation_key="ble_module_stuck",
+                translation_placeholders={"name": self.device.name},
+            )
+        else:
+            ir.async_delete_issue(self.hass, DOMAIN, self._issue_id)
 
     @callback
     def _handle_advertisement(

@@ -13,4 +13,4 @@ MODEL: Final = "Tempra TLB150"
 
 CONF_AUTH_TOKEN: Final = "auth_token"
 
-PLATFORMS: Final = [Platform.SENSOR]
+PLATFORMS: Final = [Platform.BINARY_SENSOR, Platform.SENSOR]

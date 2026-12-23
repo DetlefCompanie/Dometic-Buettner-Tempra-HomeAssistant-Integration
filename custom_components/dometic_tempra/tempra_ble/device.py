@@ -95,9 +95,20 @@ _BACKOFF_MAX = 600.0
 #: (see _ESCAPE_GRACE), and only a fresh connection brings the stream back.
 #: At 15 s that meant ~48 connections an hour, far more than the app (which
 #: stays connected) ever puts on the battery's BLE module. 4 min plus the
-#: ~1 min session gives a reading about every 5 minutes -- well inside
-#: DATA_STALE_AFTER, so the entities stay available between sessions.
-_RECONNECT_DELAY = 240.0
+#: ~1 min session gave a reading about every 5 minutes, i.e. ~250
+#: connections a day. On 2026-12-23 the module wedged anyway after about two
+#: weeks of that (06:39: no reply to the access request, later "no credits"
+#: until the battery was power-cycled at 16:35), so the gap is now 9 min:
+#: a reading about every 10 minutes and ~6 connections an hour, still well
+#: inside DATA_STALE_AFTER so the entities stay available between sessions.
+_RECONNECT_DELAY = 540.0
+#: Consecutive connections on which the battery's BLE module did not answer
+#: -- no credits, or no reply at all to the access request -- before it is
+#: reported as stuck. One or two can be a radio blip; on 2026-12-23 the hang
+#: began with unanswered access requests and turned into "no credits" later,
+#: and only a power cycle of the battery brought it back. With the backoff
+#: (30 s, 60 s, ...) the third such connection comes about 3-4 min in.
+_STUCK_AFTER = 3
 #: Gap before asking again after the master refused our token (MST+ANE).
 #: The battery stores exactly one password; while another device (the
 #: Dometic app) holds it, retrying faster changes nothing. On 2026-12-06 the
@@ -197,6 +208,8 @@ class TempraBleDevice:
         self._fail_reason = ""
         self._failed_in_row = 0
         self._failing_since = 0.0
+        # Consecutive sessions in which the BLE module did not answer.
+        self._unresponsive_in_row = 0
 
         # Per-node battery state.
         self._states: dict[int, TempraState] = {}
@@ -233,6 +246,17 @@ class TempraBleDevice:
     def aux_frames(self) -> dict[str, str]:
         """Latest frame of the undecoded second stream, for diagnostics."""
         return dict(self._aux_frames)
+
+    @property
+    def ble_module_stuck(self) -> bool:
+        """Whether the battery's BLE module looks wedged.
+
+        The link comes up but the module grants no credits or ignores the
+        access request, on :data:`_STUCK_AFTER` connections in a row. Nothing
+        we send fixes that; only power-cycling the battery does, so the owner
+        has to be told.
+        """
+        return self._unresponsive_in_row >= _STUCK_AFTER
 
     def state(self, node: int) -> TempraState | None:
         """Latest state of one battery node, if seen."""
@@ -470,20 +494,20 @@ class TempraBleDevice:
         try:
             await asyncio.wait_for(self._credit_event.wait(), timeout=CREDIT_WAIT_TIMEOUT)
         except TimeoutError:
-            _LOGGER.warning(
-                "%s: connected, but the battery granted no credits -- its BLE "
-                "module may be stuck; power-cycling the battery resets it",
-                self._base_name,
-            )
             self._fail_reason = "no credits from the battery"
+            self._count_unresponsive()
             return False
 
         if not await self._async_handshake(client):
             if self._denied:
                 self._fail_reason = "access denied (MST+ANE)"
-            elif self._fail_reason == "no battery data":
+                self._clear_unresponsive()
+            else:
+                # Not refused: the module took the request and said nothing.
                 self._fail_reason = "no reply to the access request"
+                self._count_unresponsive()
             return False
+        self._clear_unresponsive()
 
         started = time.monotonic()
         self._last_rx = started
@@ -523,6 +547,32 @@ class TempraBleDevice:
         # on its own every few minutes, and doubling the backoff after each of
         # those ordinary ends left the entities unavailable for 20+ minutes.
         return self._last_frame > started
+
+    def _count_unresponsive(self) -> None:
+        """Note a connection on which the BLE module did not answer."""
+        self._unresponsive_in_row += 1
+        if self._unresponsive_in_row == _STUCK_AFTER:
+            _LOGGER.warning(
+                "%s: connected %d times in a row, but the battery did not "
+                "answer (%s) -- its BLE module is stuck; power-cycling the "
+                "battery resets it",
+                self._base_name,
+                self._unresponsive_in_row,
+                self._fail_reason,
+            )
+        else:
+            _LOGGER.debug(
+                "%s: battery did not answer (%s, %d in a row)",
+                self._base_name,
+                self._fail_reason,
+                self._unresponsive_in_row,
+            )
+
+    def _clear_unresponsive(self) -> None:
+        """The BLE module answered again (access granted or refused)."""
+        if self.ble_module_stuck:
+            _LOGGER.warning("%s: BLE module answers again", self._base_name)
+        self._unresponsive_in_row = 0
 
     async def _async_handshake(self, client: BleakClientWithServiceCache) -> bool:
         """Run the reply-driven command sequence that starts telemetry.
