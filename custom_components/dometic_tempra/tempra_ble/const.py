@@ -125,8 +125,10 @@ POLL_INTERVAL: Final = 60.0
 #: Entities stay available this long after the last sign of life, so a few
 #: missed or failed polls do not blank the dashboard. A battery at rest barely
 #: changes, so a generous window is safe and keeps a slow relayed sibling from
-#: flickering out between the polls that refresh it.
-DATA_STALE_AFTER: Final = 600.0
+#: flickering out between the polls that refresh it. Readings come about
+#: every 10 minutes (see _RECONNECT_DELAY in device.py), so this covers one
+#: missed session plus the backoff after it.
+DATA_STALE_AFTER: Final = 1500.0
 
 #: Handshake commands. Unlike the old fixed sequence these are now driven by
 #: the battery's ASCII replies (see device.py): we send AEN, wait for MST+AEN,

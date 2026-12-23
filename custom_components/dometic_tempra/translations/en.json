@@ -55,6 +55,11 @@
     }
   },
   "entity": {
+    "binary_sensor": {
+      "ble_module_stuck": {
+        "name": "Bluetooth module stuck"
+      }
+    },
     "sensor": {
       "voltage": {
         "name": "Voltage"
@@ -95,6 +100,12 @@
       "bank_online": {
         "name": "Batteries reporting"
       }
+    }
+  },
+  "issues": {
+    "ble_module_stuck": {
+      "title": "Battery Bluetooth module stuck",
+      "description": "{name} accepts the Bluetooth connection but no longer answers, so Home Assistant receives no battery data. Home Assistant cannot fix this itself.\n\nSwitch the battery off, wait about 30 seconds and switch it on again (button on the battery or the main/disconnect switch). Data returns with the next connection, within about 10 minutes, and this message disappears on its own."
     }
   }
 }

@@ -55,6 +55,11 @@
     }
   },
   "entity": {
+    "binary_sensor": {
+      "ble_module_stuck": {
+        "name": "Bluetooth-Modul hängt"
+      }
+    },
     "sensor": {
       "voltage": {
         "name": "Spannung"
@@ -95,6 +100,12 @@
       "bank_online": {
         "name": "Meldende Batterien"
       }
+    }
+  },
+  "issues": {
+    "ble_module_stuck": {
+      "title": "Bluetooth-Modul der Batterie hängt",
+      "description": "{name} nimmt die Bluetooth-Verbindung an, antwortet aber nicht mehr. Home Assistant bekommt deshalb keine Batteriewerte und kann das nicht selbst beheben.\n\nSchalte die Batterie aus, warte etwa 30 Sekunden und schalte sie wieder ein (Taster an der Batterie oder Haupt-/Trennschalter). Die Werte kommen mit der nächsten Verbindung zurück, spätestens nach etwa 10 Minuten, und diese Meldung verschwindet von selbst."
     }
   }
 }

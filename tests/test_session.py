@@ -428,7 +428,7 @@ def test_gaps_are_logged_once_without_debug(monkeypatch, caplog) -> None:
     assert len(warnings) == 2
     assert "no battery data (BLE error: no slot)" in warnings[0]
     assert "battery data again after 3 failed connection(s)" in warnings[1]
-    assert delays[0] == device_mod._RECONNECT_DELAY == 240.0
+    assert delays[0] == device_mod._RECONNECT_DELAY == 540.0
 
 
 class DeafOnceBattery(FakeBattery):
@@ -472,3 +472,78 @@ def test_access_request_sent_at_most_twice(monkeypatch) -> None:
     assert asyncio.run(scenario()) is False
     aen = f"APP+AEN={const.DEFAULT_AUTH_TOKEN}".encode()
     assert battery.commands() == [aen, aen]
+
+
+class SilentBattery(FakeBattery):
+    """A wedged BLE module: the link comes up, but no credits ever arrive."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.silent = True
+
+    async def write_gatt_char(self, uuid, data, response=False) -> None:
+        if self.silent:
+            self.writes.append((uuid, bytes(data)))
+            return
+        await super().write_gatt_char(uuid, data, response)
+
+
+def test_stuck_module_is_reported_and_clears(monkeypatch, caplog) -> None:
+    """Three silent connections in a row flag the module; credits clear it."""
+    monkeypatch.setattr(device_mod, "CREDIT_WAIT_TIMEOUT", 0.05)
+    battery = SilentBattery()
+    dev = _make_device(monkeypatch, battery, failed_attempts=0)
+    caplog.set_level("WARNING")
+
+    async def scenario():
+        flags = []
+        for _ in range(device_mod._STUCK_AFTER + 1):
+            battery.is_connected = True
+            assert await asyncio.wait_for(dev._async_session(), 5) is False
+            flags.append(dev.ble_module_stuck)
+        battery.silent = False
+        battery.is_connected = True
+        task = asyncio.create_task(dev._async_session())
+        await asyncio.sleep(0.5)
+        battery.is_connected = False
+        dev._on_disconnected(battery)
+        await asyncio.wait_for(task, 5)
+        return flags
+
+    flags = asyncio.run(scenario())
+    n = device_mod._STUCK_AFTER
+    assert flags == [False] * (n - 1) + [True, True]
+    stuck = [r for r in caplog.records if "BLE module is stuck" in r.getMessage()]
+    assert len(stuck) == 1  # warned once, not on every attempt
+    assert not dev.ble_module_stuck  # the module answered again
+    assert any("BLE module answers again" in r.getMessage() for r in caplog.records)
+
+
+def test_unanswered_access_counts_towards_stuck(monkeypatch) -> None:
+    """The hang can start with access requests that get no reply at all."""
+    monkeypatch.setattr(device_mod, "_ACCESS_RESEND_AFTER", 0.02)
+    monkeypatch.setattr(device_mod, "HANDSHAKE_REPLY_TIMEOUT", 0.05)
+    battery = DeafOnceBattery(ignore=99)
+    dev = _make_device(monkeypatch, battery, failed_attempts=0)
+
+    async def scenario():
+        for _ in range(device_mod._STUCK_AFTER):
+            battery.is_connected = True
+            assert await asyncio.wait_for(dev._async_session(), 5) is False
+
+    asyncio.run(scenario())
+    assert dev.ble_module_stuck
+
+
+def test_refused_access_is_not_a_stuck_module(monkeypatch) -> None:
+    """MST+ANE means another device holds the battery -- it is answering."""
+    battery = OwnedBattery(reset_works=False)
+    dev = _make_device(monkeypatch, battery, failed_attempts=0)
+    dev._unresponsive_in_row = device_mod._STUCK_AFTER
+
+    async def scenario():
+        return await asyncio.wait_for(dev._async_session(), 10)
+
+    assert asyncio.run(scenario()) is False
+    assert dev._denied
+    assert not dev.ble_module_stuck
